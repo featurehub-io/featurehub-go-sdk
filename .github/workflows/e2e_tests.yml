@@ -121,7 +121,8 @@ jobs:
           docker stop todo-server && docker rm -f todo-server && \
           docker run -d \
             --network ${{ job.container.network }} \
-            -e FEATUREHUB_POLLING_INTERVAL=3s \
+            -e FEATUREHUB_CONNECT_TYPE=active \
+            -e FEATUREHUB_CONNECT_INTERVAL=5s \
             --name todo-server \
             -p 8099:8099 \
             --env-file adk-env/server.env \
