@@ -1,141 +1,106 @@
 package strategies
 
 import (
-	"fmt"
-	"reflect"
+	"encoding/json"
+	"math"
+	"regexp"
+	"strconv"
 )
 
 // TypeNumber is for numerical values:
 const TypeNumber = "NUMBER"
 
-// Number asserts the given parameters then passes on for evaluation:
-func Number(conditional string, options []interface{}, value interface{}) (bool, error) {
-	var assertedValue float64
-	var ok bool
+// strictNumberPattern is the only form a string may take to be a number (the protocol's
+// js_conversions.strict_number): an optional sign, digits, and optionally a fraction. Nothing before or after it,
+// not even whitespace; no exponents, hex, "Infinity" or leading or trailing ".".
+var strictNumberPattern = regexp.MustCompile(`^[+-]?[0-9]+(\.[0-9]+)?$`)
 
-	// Type switch on the value (because numbers can come in a bunch of interesting shapes and sizes):
-	switch value.(type) {
-	// case float32:
-	// 	assertedValue = float64(value.(float32))
+// StrictNumber converts a context or strategy value to a number, as the protocol's strict_number does: a finite
+// Go number (any int, uint or float type, or a json.Number in the strict form), or a string that is exactly a
+// decimal integer or float. Anything else (a string such as "12abc", "1e3", " 3" or "", a boolean, a time, NaN or an
+// infinity) is not a number.
+func StrictNumber(value interface{}) (float64, bool) {
+	var f float64
+	switch v := value.(type) {
 	case int:
-		assertedValue = float64(value.(int))
+		f = float64(v)
 	case int8:
-		assertedValue = float64(value.(int8))
+		f = float64(v)
 	case int16:
-		assertedValue = float64(value.(int16))
+		f = float64(v)
 	case int32:
-		assertedValue = float64(value.(int32))
+		f = float64(v)
 	case int64:
-		assertedValue = float64(value.(int64))
+		f = float64(v)
 	case uint:
-		assertedValue = float64(value.(uint))
+		f = float64(v)
 	case uint8:
-		assertedValue = float64(value.(uint8))
+		f = float64(v)
 	case uint16:
-		assertedValue = float64(value.(uint16))
+		f = float64(v)
 	case uint32:
-		assertedValue = float64(value.(uint32))
+		f = float64(v)
 	case uint64:
-		assertedValue = float64(value.(uint64))
+		f = float64(v)
+	case float32:
+		f = float64(v)
+	case float64:
+		f = v
+	case json.Number:
+		return StrictNumber(string(v))
+	case string:
+		if !strictNumberPattern.MatchString(v) {
+			return 0, false
+		}
+		parsed, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return 0, false
+		}
+		f = parsed
 	default:
-		// In case new numeric types are invented:
-		assertedValue, ok = value.(float64)
-		if !ok {
-			return false, fmt.Errorf("Unable to assert %s value (%v) as float64", reflect.TypeOf(value), value)
-		}
+		return 0, false
 	}
-
-	// Type assert all of the options:
-	var assertedOptions []float64
-	for _, option := range options {
-		assertedOption, ok := option.(float64)
-		if !ok {
-			return false, fmt.Errorf("Unable to assert value (%v) as float64", option)
-		}
-		assertedOptions = append(assertedOptions, assertedOption)
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
 	}
-
-	return evaluateNumber(conditional, assertedOptions, assertedValue), nil
+	return f, true
 }
 
-// evaluateNumber makes evaluations for TypeNumber values:
-func evaluateNumber(conditional string, options []float64, value float64) bool {
+// Number matches a NUMBER attribute (rollout-strategies.yaml matchers.NUMBER, with strict_number). A supplied value
+// that is not a number never matches, whatever the conditional (NOT_EQUALS and EXCLUDES included); option values
+// that are not numbers are ignored, as nil ones are (so NOT_EQUALS and EXCLUDES with no number values are true).
+// EQUALS, NOT_EQUALS, GREATER, GREATER_EQUALS, LESS and LESS_EQUALS compare numerically, ANY option satisfying it
+// (NOT_EQUALS: none equal). INCLUDES, EXCLUDES, STARTS_WITH, ENDS_WITH and REGEX are STRING's, on the supplied
+// number as JSToString writes it ("100.0" is "100") and the number options as they are written. It never returns an
+// error.
+func Number(conditional string, options []interface{}, value interface{}) (bool, error) {
+	supplied, ok := StrictNumber(value)
+	if !ok {
+		return false, nil
+	}
+
+	numbers := make([]float64, 0, len(options))
+	texts := make([]string, 0, len(options))
+	for _, option := range options {
+		if number, ok := StrictNumber(option); ok {
+			numbers = append(numbers, number)
+			texts = append(texts, JSToString(option))
+		}
+	}
 
 	switch conditional {
-
 	case ConditionalEquals:
-		// Return true if the value is equal to any of the options:
-		for _, option := range options {
-			if value == option {
-				return true
-			}
-		}
-		return false
-
+		return anyOf(numbers, func(n float64) bool { return supplied == n }), nil
 	case ConditionalNotEquals:
-		// Return false if the value is equal to any of the options:
-		for _, option := range options {
-			if value == option {
-				return false
-			}
-		}
-		return true
-
-	case ConditionalLess:
-		// Return false if the value is greater than or equal to any of the options:
-		for _, option := range options {
-			if value >= option {
-				return false
-			}
-		}
-		return true
-
-	case ConditionalLessEquals:
-		// Return false if the value is greater than any of the options:
-		for _, option := range options {
-			if value > option {
-				return false
-			}
-		}
-		return true
-
+		return !anyOf(numbers, func(n float64) bool { return supplied == n }), nil
 	case ConditionalGreater:
-		// Return false if the value is less than or equal to any of the options:
-		for _, option := range options {
-			if value <= option {
-				return false
-			}
-		}
-		return true
-
+		return anyOf(numbers, func(n float64) bool { return supplied > n }), nil
 	case ConditionalGreaterEquals:
-		// Return false if the value is less than any of the options:
-		for _, option := range options {
-			if value < option {
-				return false
-			}
-		}
-		return true
-
-	case ConditionalExcludes:
-		// Return false if the value is equal to any of the options:
-		for _, option := range options {
-			if value == option {
-				return false
-			}
-		}
-		return true
-
-	case ConditionalIncludes:
-		// Return true if the value is equal to any of the options:
-		for _, option := range options {
-			if value == option {
-				return true
-			}
-		}
-		return false
-
-	default:
-		return false
+		return anyOf(numbers, func(n float64) bool { return supplied >= n }), nil
+	case ConditionalLess:
+		return anyOf(numbers, func(n float64) bool { return supplied < n }), nil
+	case ConditionalLessEquals:
+		return anyOf(numbers, func(n float64) bool { return supplied <= n }), nil
 	}
+	return matchString(conditional, texts, JSToString(supplied)), nil
 }

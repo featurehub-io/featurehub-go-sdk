@@ -1,17 +1,46 @@
 package models
 
 import (
+	"encoding/json"
+	"fmt"
+
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
 )
 
-// FeatureState defines model for FeatureState.
+// FeatureState is one feature, as FeatureHub delivers it (and as snapshots carry it). id, key, l, version and type
+// are always written; value, v, fp, environmentId and strategies are left out when they are empty.
 type FeatureState struct {
-	ID         string           `json:"id,omitempty"`         // ID
-	Key        string           `json:"key,omitempty"`        // Name of the feature
-	Strategies Strategies       `json:"strategies,omitempty"` // Rollout strategy
-	Type       FeatureValueType `json:"type,omitempty"`       // Data type
-	Value      interface{}      `json:"value,omitempty"`      // the current value
-	Version    int64            `json:"version,omitempty"`    // Version
+	ID            string            `json:"id"`                      // ID, this field cannot be empty or nil
+	Key           string            `json:"key"`                     // Name of the feature, this field cannot be empty or nil
+	Locked        bool              `json:"l"`                       // Locked in its environment
+	Version       int64             `json:"version"`                 // Increases whenever the feature changes in FeatureHub
+	Type          FeatureValueType  `json:"type"`                    // Data type, this field cannot be empty or nil
+	Value         interface{}       `json:"value,omitempty"`         // the current value; nil is no value. A JSON feature's value is a string of JSON
+	StrategyID    *string           `json:"v,omitempty"`             // the id of the rollout strategy that supplied Value (for server-evaluated or snapshot-evaluated features), nil if the default applies
+	Properties    map[string]string `json:"fp,omitempty"`            // Properties from the server. Not supported in SaaS, but can be nil
+	EnvironmentID string            `json:"environmentId,omitempty"` // Environment this feature is set client side application.
+	Strategies    Strategies        `json:"strategies,omitempty"`    // Rollout strategies, in evaluation order: only for features evaluated locally
+}
+
+// UnmarshalJSON decodes a feature, accepting a version written as any JSON number (truncated to a whole number):
+func (fs *FeatureState) UnmarshalJSON(data []byte) error {
+	type plain FeatureState
+	var decoded struct {
+		plain
+		Version json.Number `json:"version"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*fs = FeatureState(decoded.plain)
+	if decoded.Version != "" {
+		version, err := decoded.Version.Float64()
+		if err != nil {
+			return fmt.Errorf("feature %s has an invalid version %s: %w", fs.Key, decoded.Version, err)
+		}
+		fs.Version = int64(version)
+	}
+	return nil
 }
 
 // AsBoolean returns a boolean value for this feature:

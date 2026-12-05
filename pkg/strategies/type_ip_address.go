@@ -1,137 +1,220 @@
 package strategies
 
 import (
-	"fmt"
-	"net"
+	"errors"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
 // TypeIPAddress is for ip-address values (eg "1.2.3.4" or "10.0.0.0/16"):
 const TypeIPAddress = "IP_ADDRESS"
 
-// parseIP get ip address from CIDR or simple ip (eg "1.2.3.4" or "10.0.0.0/16"):
-func parseIP(value string) (net.IP, error) {
-	// Check for ip contain CIDR
-	isCIDR := strings.Contains(value, "/")
-
-	if isCIDR {
-		ip, _, err := net.ParseCIDR(value)
-		return ip, err
+// IPAddress matches an IP_ADDRESS attribute (rollout-strategies.yaml matchers.IP_ADDRESS, as the netmask npm
+// package 2.0.2 does): IPv4 only. Each option is a block, in CIDR (10.0.0.0/8) or dotted-mask
+// (172.16.0.0/255.240.0.0) form, or a single address (a /32); the supplied value is an address or a block, which is
+// in a block if its first and last addresses are. Addresses are dotted quads or the short long / class A / class B
+// forms, each part decimal, octal (leading 0) or hex (leading 0x). EQUALS and INCLUDES: any option's block contains
+// it; NOT_EQUALS and EXCLUDES: none does. Any other conditional, an invalid address or block, or IPv6, never
+// matches. It never returns an error.
+func IPAddress(conditional string, options []interface{}, value interface{}) (bool, error) {
+	supplied := JSToString(value)
+	contains := func() (bool, bool) {
+		for _, option := range stringValues(options) {
+			block, err := parseNetmask(option)
+			if err != nil {
+				return false, false
+			}
+			in, err := block.contains(supplied)
+			if err != nil {
+				return false, false
+			}
+			if in {
+				return true, true
+			}
+		}
+		return false, true
 	}
-
-	// Try to parse simple ip address
-	ip := net.ParseIP(value)
-	if len(ip) == 0 {
-		return net.IP{}, fmt.Errorf("unknown ip: %s", value)
+	switch conditional {
+	case ConditionalEquals, ConditionalIncludes:
+		in, valid := contains()
+		return valid && in, nil
+	case ConditionalNotEquals, ConditionalExcludes:
+		in, valid := contains()
+		return valid && !in, nil
 	}
-
-	return ip, nil
+	return false, nil
 }
 
-// IPAddress asserts the given parameters then passes on for evaluation:
-func IPAddress(conditional string, options []interface{}, value interface{}) (bool, error) {
+var errInvalidIP = errors.New("invalid IPv4 address or block")
 
-	// Type assert the value:
-	assertedValue, ok := value.(string)
-	if !ok {
-		return false, fmt.Errorf("Unable to assert value (%v) as string", value)
+// netmask is an IPv4 block (the netmask npm package's Netmask):
+type netmask struct {
+	net, mask uint32
+	bitmask   int
+}
+
+var leadingInteger = regexp.MustCompile(`^\s*([+-]?\d+)`)
+
+func parseNetmask(text string) (*netmask, error) {
+	address, mask, _ := strings.Cut(text, "/")
+	// the npm package splits on "/" at most twice, dropping anything after a second "/"
+	mask, _, _ = strings.Cut(mask, "/")
+
+	block := &netmask{}
+	switch {
+	case mask == "":
+		block.bitmask, block.mask = 32, 0xffffffff
+	case strings.Contains(mask, "."):
+		long, err := ip2long(mask)
+		if err != nil {
+			return nil, err
+		}
+		block.bitmask = -1
+		for i := 32; i >= 0; i-- {
+			if long == jsShiftLeft(0xffffffff, 32-i) {
+				block.bitmask = i
+				break
+			}
+		}
+		if block.bitmask < 0 {
+			return nil, errInvalidIP
+		}
+		block.mask = long
+	default:
+		parts := leadingInteger.FindStringSubmatch(mask)
+		if parts == nil {
+			return nil, errInvalidIP
+		}
+		bits, err := strconv.Atoi(parts[1])
+		if err != nil || bits < 0 || bits > 32 {
+			return nil, errInvalidIP
+		}
+		block.bitmask = bits
+		if bits > 0 {
+			block.mask = jsShiftLeft(0xffffffff, 32-bits)
+		}
 	}
+	long, err := ip2long(address)
+	if err != nil {
+		return nil, err
+	}
+	block.net = long & block.mask
+	return block, nil
+}
 
-	ip, err := parseIP(assertedValue)
+// first and last are the block's base address and its broadcast address (for a /31 or /32, its last address):
+func (n *netmask) first() uint32 { return n.net }
+func (n *netmask) last() uint32 {
+	return uint32(uint64(n.net) + uint64(1)<<(32-n.bitmask) - 1)
+}
+
+// contains reports whether address (an address, or a block) is in the block:
+func (n *netmask) contains(address string) (bool, error) {
+	if strings.Index(address, "/") > 0 || len(strings.Split(address, ".")) != 4 {
+		other, err := parseNetmask(address)
+		if err != nil {
+			return false, err
+		}
+		return n.containsLong(other.first()) && n.containsLong(other.last()), nil
+	}
+	long, err := ip2long(address)
 	if err != nil {
 		return false, err
 	}
-	assertedValue = ip.String()
-
-	// Type assert all of the options:
-	var assertedOptions []string
-	for _, option := range options {
-		assertedOption, ok := option.(string)
-		if !ok {
-			return false, fmt.Errorf("Unable to assert value (%v) as string", option)
-		}
-		assertedOptions = append(assertedOptions, assertedOption)
-	}
-
-	// The string evaluations are fine for TypeIPAddress:
-	return evaluateIPAddress(conditional, assertedOptions, assertedValue), nil
+	return n.containsLong(long), nil
 }
 
-// evaluateIPAddress makes evaluations for TypeIPAddress values:
-func evaluateIPAddress(conditional string, options []string, value string) bool {
+func (n *netmask) containsLong(long uint32) bool {
+	return long&n.mask == n.net&n.mask
+}
 
-	// Make sure we have a value:
-	if len(value) == 0 {
-		return false
-	}
-
-	switch conditional {
-
-	case ConditionalEquals:
-		// Return true if the value is equal to any of the options:
-		for _, option := range options {
-			if value == option {
-				return true
+// ip2long is an IPv4 address's 32-bit value: a dotted quad, or the short forms a.b.c (c 16 bits), a.b (b 24 bits)
+// and a (32 bits), each part decimal, octal (a leading 0) or hex (a leading 0x).
+func ip2long(address string) (uint32, error) {
+	var parts []uint64
+	rest := address
+	for i := 0; i <= 3 && rest != ""; i++ {
+		if i > 0 {
+			if rest[0] != '.' {
+				return 0, errInvalidIP
 			}
+			rest = rest[1:]
 		}
-		return false
-
-	case ConditionalNotEquals:
-		// Return false if the value is equal to any of the options:
-		for _, option := range options {
-			if value == option {
-				return false
-			}
-		}
-		return true
-
-	case ConditionalExcludes:
-
-		// Parse the value IP:
-		valueIP, err := parseIP(value)
+		n, consumed, err := atob(rest)
 		if err != nil {
-			return false
+			return 0, err
 		}
-
-		// Return false if the value is included by any of the options:
-		for _, option := range options {
-
-			// Parse each option address:
-			_, optionNet, err := net.ParseCIDR(option)
-			if err != nil {
-				return false
-			}
-
-			if optionNet.Contains(valueIP) {
-				return false
-			}
-		}
-		return true
-
-	case ConditionalIncludes:
-
-		// Parse the value IP:
-		valueIP, err := parseIP(value)
-		if err != nil {
-			return false
-		}
-
-		// Return true if the value is included by any of the options:
-		for _, option := range options {
-
-			// Parse each option address:
-			_, optionNet, err := net.ParseCIDR(option)
-			if err != nil {
-				return false
-			}
-
-			if optionNet.Contains(valueIP) {
-				return true
-			}
-		}
-		return false
-
-	default:
-		return false
+		rest = rest[consumed:]
+		parts = append(parts, n)
 	}
+	if rest != "" {
+		return 0, errInvalidIP
+	}
+	limits := map[int][]uint64{
+		1: {0xffffffff},
+		2: {0xff, 0xffffff},
+		3: {0xff, 0xff, 0xffff},
+		4: {0xff, 0xff, 0xff, 0xff},
+	}[len(parts)]
+	if limits == nil {
+		return 0, errInvalidIP
+	}
+	for i, part := range parts {
+		if part > limits[i] {
+			return 0, errInvalidIP
+		}
+	}
+	switch len(parts) {
+	case 1:
+		return uint32(parts[0]), nil
+	case 2:
+		return uint32(parts[0]<<24 | parts[1]), nil
+	case 3:
+		return uint32(parts[0]<<24 | parts[1]<<16 | parts[2]), nil
+	}
+	return uint32(parts[0]<<24 | parts[1]<<16 | parts[2]<<8 | parts[3]), nil
+}
+
+// atob reads one number from the start of s (decimal, octal with a leading 0, or hex with a leading 0x): its
+// value and the characters it took.
+func atob(s string) (uint64, int, error) {
+	var n uint64
+	base, maxDigit, i := uint64(10), byte('9'), 0
+	if len(s) > 1 && s[0] == '0' {
+		if s[1] == 'x' || s[1] == 'X' {
+			i, base = 2, 16
+		} else if s[1] >= '0' && s[1] <= '9' {
+			i, base, maxDigit = 1, 8, '7'
+		}
+	}
+	start := i
+	for ; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= maxDigit:
+			n = n*base + uint64(c-'0')
+		case base == 16 && c >= 'a' && c <= 'f':
+			n = n*base + uint64(10+c-'a')
+		case base == 16 && c >= 'A' && c <= 'F':
+			n = n*base + uint64(10+c-'A')
+		default:
+			if i == start {
+				return 0, 0, errInvalidIP
+			}
+			return n, i, nil
+		}
+		if n > 0xffffffff {
+			return 0, 0, errInvalidIP
+		}
+	}
+	if i == start {
+		return 0, 0, errInvalidIP
+	}
+	return n, i, nil
+}
+
+// jsShiftLeft is JavaScript's (value << count) >>> 0: the count is taken modulo 32.
+func jsShiftLeft(value uint32, count int) uint32 {
+	return value << (uint(count) & 31)
 }

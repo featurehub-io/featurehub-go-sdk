@@ -2,96 +2,217 @@ package streamingclient
 
 import (
 	"encoding/json"
+	goerrors "errors"
+	"fmt"
+	"time"
 
-	"github.com/donovanhide/eventsource"
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/launchdarkly/eventsource"
 )
 
-// handleErrors deals with incoming server-side errors:
-func (c *StreamingClient) handleErrors() {
+// handleStreamError is called by the eventsource library for connection errors: a connection or reconnection that
+// failed (with the response's status, as a SubscriptionError), a read timeout, or the stream ending. It applies the
+// reconnect policy (core.ReconnectPolicy; the protocol's featurehub_edge.streaming.connection_errors):
+//   - a status the policy does not retry (by default a 4xx, 429 included: the SDK key or environment is rejected)
+//     stops the client for good;
+//   - anything else (by default a 5xx, 1xx, 3xx or a 2xx other than 200, a network error, a timeout or the stream
+//     ending) is temporary: it waits the policy's delay here, then the library reconnects with the Last-Event-ID;
+//   - a stream that ends after a FeatureHub event (bye included: Edge sends it when it closes a quiet connection)
+//     reconnects after the first-attempt delay, as the event reset the count of failures, unless the connection
+//     was short (see connectionTracker), when it is backed off as any failure;
+//   - once the policy's MaxAttempts consecutive attempts have failed, the client stops for good.
+//
+// (The server tells a streaming client to stop with an edge.stale config event, not a 236 status, which only
+// polling gets.)
+func (c *StreamingClient) handleStreamError(err error) eventsource.StreamErrorHandlerResult {
+	closeNow := eventsource.StreamErrorHandlerResult{CloseNow: true}
 
-	// Run forever (blocks on receiving events from the client channel):
-	for {
-		event := <-c.apiClient.Errors
+	if c.stopped.Load() {
+		return closeNow
+	}
 
-		// We may have been shut down by some external process:
-		if !c.isRunning {
-			c.logger.Info("No longer handling SSE errors")
-			break
-		}
+	// a connection that ended within the short-connection threshold is a failure whatever it delivered (its bye
+	// included): the reset its events earned has been dropped
+	if c.tracker != nil && c.tracker.connectionEnded() {
+		c.logger.WithError(err).Debug("The streaming connection ended within the short-connection threshold of its request")
+	}
 
-		c.logger.WithError(event).Trace("Error from API client")
+	subscriptionErr, stop := c.stopStatus(err)
+	if stop {
+		c.stopForStatus(subscriptionErr)
+		return closeNow
+	}
+
+	attempt := int(c.attempts.Add(1))
+	if c.policy.MaxAttempts > 0 && attempt > c.policy.MaxAttempts {
+		c.stopGivingUp(err, attempt-1)
+		return closeNow
+	}
+
+	afterStatus := subscriptionErr.Code != 0
+	serverRetry := time.Duration(c.serverRetry.Load())
+	delay := c.policy.Jittered(c.policy.Delay(attempt, afterStatus, serverRetry))
+	c.logger.WithError(err).WithField("attempt", attempt).WithField("delay", delay).Debug("Error from SSE stream, reconnecting")
+
+	// the library then waits its own delay, which is the server's retry: delay if it sent one (else zero)
+	wait := time.NewTimer(max(delay-serverRetry, 0))
+	defer wait.Stop()
+	select {
+	case <-wait.C:
+		return eventsource.StreamErrorHandlerResult{}
+	case <-c.done:
+		return closeNow // closed while waiting
+	}
+}
+
+// stopStatus reports whether err is an HTTP response with a status the reconnect policy does not retry (by default
+// a 4xx), which means the client must stop for good. Errors without a status (network errors, timeouts) are
+// temporary.
+func (c *StreamingClient) stopStatus(err error) (eventsource.SubscriptionError, bool) {
+	var subscriptionErr eventsource.SubscriptionError
+	if !goerrors.As(err, &subscriptionErr) {
+		return eventsource.SubscriptionError{}, false
+	}
+	return subscriptionErr, !c.policy.RetriesStatus(subscriptionErr.Code)
+}
+
+// stopForStatus stops the client for good after a stopStatus response, and reports it: a 4xx as a rejected SDK key
+// or server address, any other status as one the reconnect policy gave up on.
+func (c *StreamingClient) stopForStatus(subscriptionErr eventsource.SubscriptionError) {
+	reasonType, message := errors.ErrKeyRejected, "The FeatureHub server rejected the SDK key or server address, stopping"
+	if subscriptionErr.Code < 400 || subscriptionErr.Code >= 500 {
+		reasonType, message = errors.ErrReconnectGaveUp, "The FeatureHub server sent a status the reconnect policy does not retry, stopping"
+	}
+	reason := errors.NewStopReason(reasonType, fmt.Sprintf("status %d: %s", subscriptionErr.Code, subscriptionErr.Message))
+	if !c.stop(reason) {
+		return // already stopped (e.g. closed while this error was being handled), so this did not stop it
+	}
+	details := map[string]interface{}{"status": subscriptionErr.Code, "message": subscriptionErr.Message}
+	c.reportFatalError(reason, message, details)
+}
+
+// stopGivingUp stops the client for good once the reconnect policy's attempts have all failed, and reports it:
+// nothing will reconnect, so it is a permanent failure, not a lost connection.
+func (c *StreamingClient) stopGivingUp(err error, attempts int) {
+	reason := errors.NewStopReason(errors.ErrReconnectGaveUp, fmt.Sprintf("%d attempts failed, the last: %v", attempts, err))
+	if !c.stop(reason) {
+		return
+	}
+	c.reportFatalError(reason, "Could not reconnect to the FeatureHub server, stopping", map[string]interface{}{"attempts": attempts, "error": err.Error()})
+}
+
+// retrySetter is an event that may carry an SSE retry: field (in milliseconds; the library's events do):
+type retrySetter interface {
+	Retry() int64
+}
+
+// noteServerRetry keeps an event's SSE retry: delay (capped as the library caps it), which the library waits itself,
+// and which replaces the reconnect policy's network-error delay (raised to at least core.MinServerRetryDelay):
+func (c *StreamingClient) noteServerRetry(event eventsource.Event) {
+	if r, ok := event.(retrySetter); ok && r.Retry() > 0 {
+		retry := min(time.Duration(r.Retry())*time.Millisecond, eventsource.MaxServerDirectedRetryDelay)
+		c.serverRetry.Store(int64(retry))
 	}
 }
 
 // handleEvents deals with incoming server-side events:
 func (c *StreamingClient) handleEvents() {
 
-	// Run forever (blocks on receiving events from the client channel):
-	for {
-		event := <-c.apiClient.Events
+	// Run until the stream is closed (blocks on receiving events from the client channel):
+	for event := range c.events {
 
 		// We may have been shut down by some external process:
-		if !c.isRunning {
+		if !c.isRunning.Load() {
 			c.logger.Info("No longer handling SSE events")
 			break
 		}
 
-		// Handle the different types of events that can be received on this channel:
-		switch models.Event(event.Event()) {
-
-		// Control messages:
-		case models.SSEAck, models.SSEBye:
-			c.logger.WithField("event", event.Event()).Trace("Received SSE control event")
-
-		// Errors (from the SSE client):
-		case models.SSEError:
-			c.handleSSEError(event)
-
-		// FeatureHub configuration events:
-		case models.FHConfig:
-			c.handleFHConfigEvent(event)
-
-		// Delete a feature from our list:
-		case models.FHDeleteFeature:
-			c.handleFHDeleteFeature(event)
-
-		// Failures (from the FeatureHub server):
-		case models.FHFailure:
-			details := map[string]interface{}{
-				"event":   event.Event(),
-				"message": event.Data(),
-			}
-			c.fatalErrorHandler(&errors.ErrFromAPI{}, "Failure from FeatureHub server", details)
-
-		// One specific feature (replaces the previous version):
-		case models.FHFeature:
-			c.handleFHFeature(event)
-
-		// An entire feature set (replaces what we currently have):
-		case models.FHFeatures:
-			c.handleFHFeatures(event)
-
-		// Everything else just gets logged:
-		default:
-			c.logger.WithField("event", event.Event()).Trace("Received SSE event")
-		}
+		c.noteServerRetry(event)
+		c.handleEvent(event)
 	}
 }
 
-func (c *StreamingClient) handleSSEError(event eventsource.Event) {
-	// If we're already running then just log an error, otherwise panic:
-	if c.hasData {
-		c.logger.WithError(&errors.ErrFromAPI{}).WithField("event", event.Event()).WithField("message", event.Data()).Error("Error from API client")
-	} else {
-		// Use the fatalErrorHandler for this one:
-		details := map[string]interface{}{
-			"event":   event.Event(),
-			"message": event.Data(),
+// handleEvent deals with one server-side event:
+func (c *StreamingClient) handleEvent(event eventsource.Event) {
+	// Handle the different types of events that can be received on this channel:
+	switch models.Event(event.Event()) {
+
+	// Control messages:
+	case models.SSEAck, models.SSEBye:
+		c.logger.WithField("event", event.Event()).Trace("Received SSE control event")
+
+	// An error event is ignored, as the protocol says: failures to connect are told apart by their status in
+	// handleStreamError, and the server stops the client with a failure event:
+	case models.SSEError:
+		c.logger.WithField("event", event.Event()).WithField("data", event.Data()).Debug("Ignored an SSE error event")
+
+	// FeatureHub configuration events:
+	case models.FHConfig:
+		c.handleFHConfigEvent(event)
+
+	// Delete a feature from our list:
+	case models.FHDeleteFeature:
+		feature := &models.FeatureState{}
+		if err := json.Unmarshal([]byte(event.Data()), feature); err != nil {
+			c.logger.WithError(err).WithField("event", "feature").Error("Error unmarshaling SSE payload")
+			return
 		}
-		c.fatalErrorHandler(&errors.ErrFromAPI{}, "Error from API client", details)
+
+		feature.EnvironmentID = c.config.EnvironmentID()
+
+		c.repository.ProcessDeleteFeature(feature)
+
+	// Failures (from the FeatureHub server):
+	case models.FHFailure:
+		c.stopForEvent(event, "Failure from FeatureHub server, stopping")
+
+	// One specific feature (replaces the previous version):
+	case models.FHFeature:
+		feature := &models.FeatureState{}
+		if err := json.Unmarshal([]byte(event.Data()), feature); err != nil {
+			c.logger.WithError(err).WithField("event", "feature").Error("Error unmarshaling SSE payload")
+			return
+		}
+
+		feature.EnvironmentID = c.config.EnvironmentID()
+
+		c.repository.ProcessFeature(feature)
+
+	// An entire feature set (replaces what we currently have):
+	case models.FHFeatures:
+		var features []*models.FeatureState
+		if err := json.Unmarshal([]byte(event.Data()), &features); err != nil {
+			c.logger.WithError(err).WithField("event", "features").Error("Error unmarshaling SSE payload")
+			return
+		}
+
+		// set their EnvironmentID
+		for _, feature := range features {
+			feature.EnvironmentID = c.config.EnvironmentID()
+		}
+
+		c.repository.ProcessFeatures(features)
+
+	// Everything else just gets logged:
+	default:
+		c.logger.WithField("event", event.Event()).Trace("Received SSE event")
 	}
+}
+
+// stopForEvent stops the client for good after a failure event from the server - it disconnects and
+// never reconnects - and reports it as a fatal error:
+func (c *StreamingClient) stopForEvent(event eventsource.Event, message string) {
+	reason := errors.NewStopReason(errors.ErrServerError, fmt.Sprintf("%s event: %s", event.Event(), event.Data()))
+	if !c.stop(reason) {
+		return // already stopped (e.g. closed, or by an earlier event), so this did not stop it
+	}
+
+	details := map[string]interface{}{
+		"event":   event.Event(),
+		"message": event.Data(),
+	}
+	c.reportFatalError(reason, message, details)
 }
 
 func (c *StreamingClient) handleFHConfigEvent(event eventsource.Event) {
@@ -105,84 +226,11 @@ func (c *StreamingClient) handleFHConfigEvent(event eventsource.Event) {
 	// Handle "edge.stale" config:
 	if configEvent.EdgeStale {
 
-		// Close the SSE client connection:
-		c.logger.Warn("The FeatureHub server has requested that we close our connection (edge.stale)! No further updates will be received - existing data will continue to be served")
-		c.isRunning = false
-		c.apiClient.Close()
-	}
-}
-
-func (c *StreamingClient) handleFHDeleteFeature(event eventsource.Event) {
-
-	// Unmarshal the event payload:
-	feature := &models.FeatureState{}
-	if err := json.Unmarshal([]byte(event.Data()), feature); err != nil {
-		c.logger.WithError(err).WithField("event", "feature").Error("Error unmarshaling SSE payload")
-	}
-
-	// Delete the feature:
-	c.featuresMutex.Lock()
-	defer c.featuresMutex.Unlock()
-	delete(c.features, feature.Key)
-
-	c.logger.WithField("key", feature.Key).Debug("Deleted a feature")
-}
-
-func (c *StreamingClient) handleFHFeature(event eventsource.Event) {
-
-	// Unmarshal the event payload:
-	feature := &models.FeatureState{}
-	if err := json.Unmarshal([]byte(event.Data()), feature); err != nil {
-		c.logger.WithError(err).WithField("event", "feature").Error("Error unmarshaling SSE payload")
-	}
-
-	// Take the new feature (or ignore if the version is not newer):
-	c.featuresMutex.Lock()
-	defer c.featuresMutex.Unlock()
-	if currentFeature, ok := c.features[feature.Key]; ok {
-		if feature.Version <= currentFeature.Version {
-			c.logger.WithField("key", feature.Key).Debug("Received an old feature from server")
-			return
+		// Close the client for good - it will not reconnect, and cannot be connected again. The warning is only
+		// logged if this stopped it (not if it was already closed):
+		reason := errors.NewStopReason(errors.ErrServerRequestedStop, "edge.stale")
+		if c.stop(reason) {
+			c.reportServerStop(reason, "The FeatureHub server has requested that we close our connection (edge.stale)", nil)
 		}
 	}
-
-	// Otherwise this is a new feature, so we just take it:
-	c.logger.WithField("key", feature.Key).Debug("Received a new feature from server")
-	c.features[feature.Key] = feature
-	c.notify(feature)
-	c.isReady()
-}
-
-func (c *StreamingClient) handleFHFeatures(event eventsource.Event) {
-
-	// Unmarshal the event payload:
-	features := []*models.FeatureState{}
-	if err := json.Unmarshal([]byte(event.Data()), &features); err != nil {
-		c.logger.WithError(err).WithField("event", "features").Error("Error unmarshaling SSE payload")
-	}
-
-	// Create a new map of features:
-	newFeatures := make(map[string]*models.FeatureState)
-	for _, newFeature := range features {
-		newFeatures[newFeature.Key] = newFeature
-	}
-
-	// Take the new features:
-	c.featuresMutex.Lock()
-	oldFeatures := c.features
-	c.features = newFeatures
-	c.isReady()
-	c.featuresMutex.Unlock()
-
-	// Compare versions to see who should be notified:
-	for _, newFeature := range newFeatures {
-		if oldFeature, ok := oldFeatures[newFeature.Key]; ok {
-			if newFeature.Version <= oldFeature.Version {
-				continue
-			}
-		}
-		c.notify(newFeature)
-	}
-
-	c.logger.Debugf("Received %d features from server", len(features))
 }

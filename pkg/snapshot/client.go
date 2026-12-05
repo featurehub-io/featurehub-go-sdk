@@ -1,0 +1,366 @@
+package snapshot
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/featurehub-io/featurehub-go-sdk/pkg/core"
+	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/pkg/interfaces"
+	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/sirupsen/logrus"
+)
+
+// Client is an edge client that gets the features from a snapshot server (see NewHandler) rather than from
+// FeatureHub: it polls the server (ActiveRest), or refreshes when features are read and the last response is older
+// than the interval (PassiveRest).
+//
+//   - With SendContext, the evaluation context given to Init is sent as query parameters (a list being a repeated
+//     parameter), added to any already in the URL, so the server evaluates the features for it.
+//   - Each response is loaded as a full set of features. Its ETag is sent back as If-None-Match (for the same
+//     URL), so the server can answer 304 Not Modified while the features are unchanged.
+//   - A 4xx response (other than 429) means the server has rejected the request: the client stops for
+//     good, and reports it as a fatal error. Other errors are logged, and a later request retries.
+type Client struct {
+	config     *core.Config
+	options    core.SnapshotOptions
+	repository interfaces.InternalRepository
+	logger     *logrus.Logger
+	httpClient *http.Client
+	url        *url.URL
+	active     bool          // polling on a timer, rather than refreshing on read
+	interval   time.Duration // the poll interval, and how long a response is fresh
+
+	ctx    context.Context // cancelled by Close, which aborts a request in progress
+	cancel context.CancelFunc
+
+	requestMu   sync.Mutex // one request at a time
+	mu          sync.Mutex // guards the fields below
+	etag        string     // the ETag of the last features loaded
+	etagURL     string     // the request URL etag belongs to
+	nextAllowed time.Time  // before this, an unforced request does nothing
+	started     bool       // Connect has been called
+	timer       *time.Timer
+
+	stopped    atomic.Bool
+	stopReason atomic.Pointer[error]
+}
+
+// NewClient makes a snapshot client for config (whose Snapshot options must be set) and its repository.
+func NewClient(config *core.Config, repository interfaces.InternalRepository) (*Client, error) {
+	if config.Snapshot == nil {
+		return nil, errors.NewErrBadConfig("the config has no snapshot options")
+	}
+	if err := config.Validate(); err != nil {
+		return nil, err
+	}
+	parsed, err := url.Parse(config.Snapshot.URL)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return nil, errors.NewErrBadConfig(fmt.Sprintf("invalid snapshot URL %q", config.Snapshot.URL))
+	}
+
+	httpClient := config.Snapshot.HTTPClient
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
+	logger := config.Logger
+	if logger == nil {
+		logger = logrus.StandardLogger()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Client{
+		config:     config,
+		options:    *config.Snapshot,
+		repository: repository,
+		logger:     logger,
+		httpClient: httpClient,
+		url:        parsed,
+		active:     config.EdgeType() == models.EdgeActiveRest,
+		interval:   config.Timeout(),
+		ctx:        ctx,
+		cancel:     cancel,
+	}, nil
+}
+
+// Connect makes the first request (in the background if the repository already has features), and in polling
+// mode schedules the next one.
+func (c *Client) Connect() {
+	c.mu.Lock()
+	if c.started || c.stopped.Load() {
+		c.mu.Unlock()
+		return
+	}
+	c.started = true
+	c.mu.Unlock()
+
+	first := func() {
+		if err := c.request(true); err != nil {
+			c.logger.WithError(err).Error("featurehub: could not fetch the feature snapshot")
+		}
+		c.scheduleNext()
+	}
+	if c.repository.IsReady() {
+		go first()
+	} else {
+		first()
+	}
+}
+
+// Poll refreshes the features if the last response is older than the interval (passive mode only; polling mode
+// polls on its own). It does nothing while a request is in progress.
+func (c *Client) Poll() error {
+	if c.active || c.stopped.Load() || c.interval <= 0 {
+		return nil // an interval of 0 polls once (Connect's request), and never refreshes
+	}
+	go func() {
+		if err := c.requestUnlessBusy(); err != nil {
+			c.logger.WithError(err).Error("featurehub: could not refresh the feature snapshot")
+		}
+	}()
+	return nil
+}
+
+// ContextChange fetches the features for the new context (the config's ContextAttributes) straight away. Before
+// Connect it does nothing, as Connect's first request uses the context.
+func (c *Client) ContextChange(string) {
+	c.mu.Lock()
+	started := c.started
+	c.mu.Unlock()
+	if !started || !c.options.SendContext {
+		return
+	}
+	go func() {
+		if err := c.request(true); err != nil {
+			c.logger.WithError(err).Error("featurehub: could not fetch the feature snapshot for the new context")
+		}
+	}()
+}
+
+// Close stops the client for good, aborting a request in progress.
+func (c *Client) Close() {
+	c.stop(errors.ErrClientClosed)
+}
+
+// Stopped reports whether the client has stopped for good (closed, or the server rejected its requests).
+func (c *Client) Stopped() bool {
+	return c.stopped.Load()
+}
+
+// StopReason returns why the client stopped, or nil if it has not.
+func (c *Client) StopReason() error {
+	if reason := c.stopReason.Load(); reason != nil {
+		return *reason
+	}
+	return nil
+}
+
+// stop stops the client, and reports whether this was the first stop (whose reason is kept):
+func (c *Client) stop(reason error) bool {
+	first := c.stopReason.CompareAndSwap(nil, &reason)
+	c.stopped.Store(true)
+	c.cancel()
+	c.mu.Lock()
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	c.mu.Unlock()
+	return first
+}
+
+// scheduleNext schedules the next poll (polling mode) the full interval after this one finished, whether it
+// succeeded or failed, so a failure never becomes a tight retry loop. Each poll is scheduled once the previous one
+// has finished and is forced, so none is skipped as still fresh.
+func (c *Client) scheduleNext() {
+	if !c.active || c.stopped.Load() || c.interval <= 0 {
+		return // an interval of 0 polls once (Connect's request)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.timer = time.AfterFunc(c.interval, func() {
+		if err := c.request(true); err != nil {
+			c.logger.WithError(err).Error("featurehub: could not fetch the feature snapshot")
+		}
+		c.scheduleNext()
+	})
+}
+
+// RequestURL is the URL requested: the snapshot URL, with the context's attributes as query parameters if
+// SendContext is set and there are any (each replacing a parameter of the same name in the URL; userkey first).
+func (c *Client) RequestURL() string {
+	requestURL, _ := c.requestFor()
+	return requestURL
+}
+
+// requestFor is the URL to request for the current context, and the context's x-featurehub header (recorded with
+// the features it gets, "" if no context is sent):
+func (c *Client) requestFor() (string, string) {
+	if !c.options.SendContext {
+		return c.url.String(), ""
+	}
+	attributes := c.config.ContextAttributes()
+	return c.requestURLFor(attributes), models.HeaderFromAttributes(attributes)
+}
+
+// requestURLFor is the URL to request for a context's attributes (see RequestURL):
+func (c *Client) requestURLFor(attributes map[string][]string) string {
+	if len(attributes) == 0 {
+		return c.url.String()
+	}
+
+	existing := c.url.Query()
+	for name := range attributes {
+		existing.Del(name)
+	}
+	names := make([]string, 0, len(attributes))
+	for name := range attributes {
+		names = append(names, name)
+	}
+	slices.SortFunc(names, func(a, b string) int {
+		switch {
+		case a == "userkey":
+			return -1
+		case b == "userkey":
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
+	parts := make([]string, 0, len(names)+1)
+	if encoded := existing.Encode(); encoded != "" {
+		parts = append(parts, encoded)
+	}
+	for _, name := range names {
+		for _, value := range attributes[name] {
+			parts = append(parts, url.QueryEscape(name)+"="+url.QueryEscape(value))
+		}
+	}
+	withContext := *c.url
+	withContext.RawQuery = strings.Join(parts, "&")
+	return withContext.String()
+}
+
+// requestUnlessBusy makes an unforced request, unless one is already in progress:
+func (c *Client) requestUnlessBusy() error {
+	if !c.requestMu.TryLock() {
+		return nil
+	}
+	defer c.requestMu.Unlock()
+	return c.requestLocked(false)
+}
+
+// request fetches the features, unless the last response is still fresh and force is false. A forced request
+// waits for one in progress.
+func (c *Client) request(force bool) error {
+	c.requestMu.Lock()
+	defer c.requestMu.Unlock()
+	return c.requestLocked(force)
+}
+
+func (c *Client) requestLocked(force bool) error {
+	if c.stopped.Load() {
+		return nil
+	}
+	started := time.Now()
+	requestURL, header := c.requestFor()
+
+	c.mu.Lock()
+	if !force && started.Before(c.nextAllowed) {
+		c.mu.Unlock()
+		return nil
+	}
+	etag := ""
+	if c.etagURL == requestURL {
+		etag = c.etag
+	}
+	c.mu.Unlock()
+
+	ctx := c.ctx
+	if c.options.RequestTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.options.RequestTimeout)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
+	if err != nil {
+		return c.failed(err)
+	}
+	req.Header.Set("Accept", "application/json")
+	for name, value := range c.options.Headers {
+		req.Header.Set(name, value)
+	}
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		if c.stopped.Load() {
+			return nil // closed while waiting
+		}
+		return c.failed(fmt.Errorf("fetching features from %s: %w", requestURL, err))
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return c.failed(fmt.Errorf("reading features from %s: %w", requestURL, err))
+	}
+
+	// the context changed while waiting: these features are for the old one
+	if c.RequestURL() != requestURL || c.stopped.Load() {
+		return nil
+	}
+
+	switch status := resp.StatusCode; {
+	case status == http.StatusNotModified:
+		c.fresh(started)
+		return nil
+	case status == http.StatusOK:
+		snapshot, err := models.DecodeFeatureSnapshot(body)
+		if err != nil {
+			return c.failed(fmt.Errorf("features from %s: %w", requestURL, err))
+		}
+		c.mu.Lock()
+		// the server's ETag, else the body's sha quoted, else none (no If-None-Match): the client computes no sha
+		c.etag = resp.Header.Get("ETag")
+		if c.etag == "" && snapshot.SHA != "" {
+			c.etag = models.ETag(snapshot.SHA)
+		}
+		c.etagURL = requestURL
+		c.mu.Unlock()
+		c.fresh(started)
+		interfaces.ProcessFeaturesFor(c.repository, header, snapshot.Features)
+		return nil
+	case status >= 400 && status < 500 && status != http.StatusTooManyRequests: // your own server may rate-limit
+		reason := errors.NewStopReason(errors.ErrKeyRejected, fmt.Sprintf("status %d", status))
+		if c.stop(reason) {
+			c.config.ReportStopped(reason, fmt.Sprintf("%s rejected the request; no further requests will be made", c.url.Redacted()),
+				map[string]interface{}{"status": status})
+		}
+		return nil
+	default:
+		return c.failed(fmt.Errorf("fetching features from %s gave %d", requestURL, status))
+	}
+}
+
+// fresh records a successful response: no unforced request until the interval after it started.
+func (c *Client) fresh(started time.Time) {
+	c.mu.Lock()
+	c.nextAllowed = started.Add(c.interval)
+	c.mu.Unlock()
+}
+
+// failed records a failed request, so no unforced request is made until the interval has passed, and returns err.
+func (c *Client) failed(err error) error {
+	c.mu.Lock()
+	c.nextAllowed = time.Now().Add(c.interval)
+	c.mu.Unlock()
+	return err
+}
