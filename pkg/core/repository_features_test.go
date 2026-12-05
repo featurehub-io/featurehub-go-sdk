@@ -41,6 +41,35 @@ func ffs(data string) *models.FeatureState {
 	return features
 }
 
+// getBoolean, getNumber, getString, getRawJSON and properties read a feature from the repository, as the provider
+// does before evaluating its strategies:
+func getBoolean(repo *ClientFeatureHubRepository, key string) (bool, error) {
+	_, _, value, err := repo.GetInternalBoolean(context.TODO(), key)
+	return value, err
+}
+
+func getNumber(repo *ClientFeatureHubRepository, key string) (*float64, error) {
+	_, _, value, err := repo.GetInternalNumber(context.TODO(), key)
+	return value, err
+}
+
+func getString(repo *ClientFeatureHubRepository, key string) (*string, error) {
+	_, _, value, err := repo.GetInternalString(context.TODO(), key, models.TypeString)
+	return value, err
+}
+
+func getRawJSON(repo *ClientFeatureHubRepository, key string) (*string, error) {
+	_, _, value, err := repo.GetInternalString(context.TODO(), key, models.TypeJSON)
+	return value, err
+}
+
+func properties(repo *ClientFeatureHubRepository, key string) map[string]string {
+	if feature := repo.featureMap()[key]; feature != nil {
+		return feature.Properties
+	}
+	return nil
+}
+
 func TestRepositoryFeatures(t *testing.T) {
 	repo := createRepository()
 
@@ -63,46 +92,46 @@ func TestRepositoryFeatures(t *testing.T) {
 	assert.Equal(t, "this is a string", value)
 
 	// Look for a boolean feature that is NOT a boolean:
-	booleanFeature, err := repo.GetBoolean(context.TODO(), "stringfeature")
+	booleanFeature, err := getBoolean(repo, "stringfeature")
 	assert.Error(t, err)
 	assert.IsType(t, &errors.ErrInvalidType{}, err)
 
 	// Look for a boolean feature that IS a boolean:
-	booleanFeature, err = repo.GetBoolean(context.TODO(), "booleanfeature")
+	booleanFeature, err = getBoolean(repo, "booleanfeature")
 	assert.NoError(t, err)
 	assert.Equal(t, true, booleanFeature)
 
 	// Look for a JSON feature that is NOT JSON:
-	jsonFeature, err := repo.GetRawJSON(context.TODO(), "numberfeature")
+	jsonFeature, err := getRawJSON(repo, "numberfeature")
 	assert.Error(t, err)
 	assert.IsType(t, &errors.ErrInvalidType{}, err)
 
 	// Look for a JSON feature that IS JSON:
-	jsonFeature, err = repo.GetRawJSON(context.TODO(), "jsonfeature")
+	jsonFeature, err = getRawJSON(repo, "jsonfeature")
 	assert.NoError(t, err)
 	if assert.NotNil(t, jsonFeature) {
 		assert.Equal(t, `{"is_crufty": true}`, *jsonFeature)
 	}
 
 	// Look for a number feature that is NOT a number:
-	numberFeature, err := repo.GetNumber(context.TODO(), "stringfeature")
+	numberFeature, err := getNumber(repo, "stringfeature")
 	assert.Error(t, err)
 	assert.IsType(t, &errors.ErrInvalidType{}, err)
 
 	// Look for a number feature that IS a number:
-	numberFeature, err = repo.GetNumber(context.TODO(), "numberfeature")
+	numberFeature, err = getNumber(repo, "numberfeature")
 	assert.NoError(t, err)
 	if assert.NotNil(t, numberFeature) {
 		assert.Equal(t, float64(123456789), *numberFeature)
 	}
 
 	// Look for a string feature that is NOT a string:
-	stringFeature, err := repo.GetString(context.TODO(), "numberfeature")
+	stringFeature, err := getString(repo, "numberfeature")
 	assert.Error(t, err)
 	assert.IsType(t, &errors.ErrInvalidType{}, err)
 
 	// Look for a string feature that DOES exist:
-	stringFeature, err = repo.GetString(context.TODO(), "stringfeature")
+	stringFeature, err = getString(repo, "stringfeature")
 	assert.NoError(t, err)
 	if assert.NotNil(t, stringFeature) {
 		assert.Equal(t, "this is a string", *stringFeature)
@@ -113,7 +142,7 @@ func TestRepositoryFeatures(t *testing.T) {
 
 	repo.ProcessFeature(anotherFeature)
 
-	booleanFeature, err = repo.GetBoolean(context.TODO(), "booleanfeature")
+	booleanFeature, err = getBoolean(repo, "booleanfeature")
 	assert.NoError(t, err)
 	assert.Equal(t, false, booleanFeature)
 
@@ -122,7 +151,7 @@ func TestRepositoryFeatures(t *testing.T) {
 func TestPropertiesReturnsNilForUnknownFeature(t *testing.T) {
 	repo := createRepository()
 
-	result := repo.Properties(context.TODO(), "does-not-exist")
+	result := properties(repo, "does-not-exist")
 	assert.Nil(t, result)
 }
 
@@ -130,7 +159,7 @@ func TestPropertiesReturnsNilWhenFeatureHasNoProperties(t *testing.T) {
 	repo := createRepository()
 	repo.ProcessFeature(ffs(`{"id":"id-myfeature","key":"myfeature","type":"BOOLEAN","value":true,"version":1}`))
 
-	result := repo.Properties(context.TODO(), "myfeature")
+	result := properties(repo, "myfeature")
 	assert.Nil(t, result)
 }
 
@@ -138,7 +167,7 @@ func TestPropertiesReturnsMapWhenFeatureHasProperties(t *testing.T) {
 	repo := createRepository()
 	repo.ProcessFeature(ffs(`{"id":"id-myfeature","key":"myfeature","type":"STRING","value":"hello","version":1,"fp":{"color":"red","size":"large"}}`))
 
-	result := repo.Properties(context.TODO(), "myfeature")
+	result := properties(repo, "myfeature")
 	assert.Equal(t, map[string]string{"color": "red", "size": "large"}, result)
 }
 
@@ -154,7 +183,7 @@ func TestPropertiesReturnsEmptyMapForFeatureWithEmptyProperties(t *testing.T) {
 	}
 	repo.ProcessFeature(feature)
 
-	result := repo.Properties(context.TODO(), "myfeature")
+	result := properties(repo, "myfeature")
 	assert.NotNil(t, result)
 	assert.Empty(t, result)
 }

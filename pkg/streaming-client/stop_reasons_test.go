@@ -47,7 +47,7 @@ func TestOnlyTheFirstErrorEventCallsFatalHandler(t *testing.T) {
 	calls := countFatalErrors(client)
 	client.isRunning.Store(true)
 
-	client.stopForEvent(&testEvent{event: string(models.SSEError), data: "first"}, "error")
+	client.stopForEvent(&testEvent{event: string(models.FHFailure), data: "first"}, "failure")
 	client.stopForEvent(&testEvent{event: string(models.FHFailure), data: "second"}, "failure")
 
 	assert.Eventually(t, func() bool { return calls.Load() >= 1 }, 2*time.Second, 10*time.Millisecond)
@@ -64,7 +64,7 @@ func TestStoppedClientAlwaysHasItsReason(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			client.stopForEvent(&testEvent{event: string(models.SSEError), data: "boom"}, "error")
+			client.stopForEvent(&testEvent{event: string(models.FHFailure), data: "boom"}, "failure")
 		}()
 		for !client.Stopped() {
 		}
@@ -79,10 +79,6 @@ func TestStopReasonsCanBeMatched(t *testing.T) {
 	assert.ErrorIs(t, client.StopReason(), errors.ErrKeyRejected)
 	var apiErr *errors.ErrFromAPI
 	assert.ErrorAs(t, client.StopReason(), &apiErr, "stop reasons from the server are still ErrFromAPI")
-
-	stale, _ := newTestStreamingClient(t)
-	stale.stopForStatus(eventsource.SubscriptionError{Code: statusStale})
-	assert.ErrorIs(t, stale.StopReason(), errors.ErrServerRequestedStop)
 
 	edgeStale, _ := newTestStreamingClient(t)
 	edgeStale.handleFHConfigEvent(&testEvent{event: string(models.FHConfig), data: `{"edge.stale":true}`})

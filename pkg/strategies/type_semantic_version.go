@@ -1,148 +1,64 @@
 package strategies
 
 import (
-	"fmt"
-	"regexp"
+	"math"
 	"strings"
-
-	"github.com/mcuadros/go-version"
 )
 
 // TypeSemanticVersion is for semver values (eg 2.1.3):
 const TypeSemanticVersion = "SEMANTIC_VERSION"
 
-// SemanticVersion asserts the given parameters then passes on for evaluation:
-func SemanticVersion(conditional string, options []interface{}, value interface{}) (bool, error) {
-
-	// Type assert the value:
-	assertedValue, ok := value.(string)
-	if !ok {
-		return false, fmt.Errorf("Unable to assert value (%v) as string", value)
-	}
-
-	// Type assert all of the options:
-	var assertedOptions []string
-	for _, option := range options {
-		assertedOption, ok := option.(string)
-		if !ok {
-			return false, fmt.Errorf("Unable to assert value (%v) as string", option)
+// semverCompare compares two versions as the semver-compare npm package (1.0.0) does
+// (rollout-strategies.yaml matchers.SEMANTIC_VERSION.compare): 1, -1 or 0. The first three "."-separated parts
+// are compared as JavaScript numbers (a missing part is NaN); a number beats NaN, and two NaNs are equal.
+// Pre-release and build suffixes are not understood ("1.2.3-beta" has a NaN third part).
+func semverCompare(a, b string) int {
+	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < 3; i++ {
+		na, nb := math.NaN(), math.NaN()
+		if i < len(pa) {
+			na = jsNumber(pa[i])
 		}
-		assertedOptions = append(assertedOptions, assertedOption)
+		if i < len(pb) {
+			nb = jsNumber(pb[i])
+		}
+		switch {
+		case na > nb:
+			return 1
+		case nb > na:
+			return -1
+		case !math.IsNaN(na) && math.IsNaN(nb):
+			return 1
+		case math.IsNaN(na) && !math.IsNaN(nb):
+			return -1
+		}
 	}
-
-	return evaluateSemanticVersion(conditional, assertedOptions, assertedValue), nil
+	return 0
 }
 
-// evaluateSemanticVersion makes evaluations for TypeSemanticVersion values:
-func evaluateSemanticVersion(conditional string, options []string, value string) bool {
-
-	// Make sure we have a value:
-	if len(value) == 0 {
-		return false
+// SemanticVersion matches a SEMANTIC_VERSION attribute (rollout-strategies.yaml matchers.SEMANTIC_VERSION): the
+// supplied value and the options (nil ones dropped) as JSToString writes them, compared with semverCompare.
+// EQUALS and INCLUDES: any option compares equal; NOT_EQUALS and EXCLUDES: any option compares unequal (ANY, not
+// none); GREATER, GREATER_EQUALS, LESS and LESS_EQUALS: the supplied version compares so with any option.
+// STARTS_WITH, ENDS_WITH and REGEX never match. It never returns an error.
+func SemanticVersion(conditional string, options []interface{}, value interface{}) (bool, error) {
+	supplied := JSToString(value)
+	compare := func(test func(int) bool) bool {
+		return anyOf(stringValues(options), func(o string) bool { return test(semverCompare(supplied, o)) })
 	}
-
 	switch conditional {
-
-	case ConditionalEquals:
-		// Return true if the value is equal to any of the options:
-		for _, option := range options {
-			if value == option {
-				return true
-			}
-		}
-		return false
-
-	case ConditionalNotEquals:
-		// Return false if the value is equal to any of the options:
-		for _, option := range options {
-			if value == option {
-				return false
-			}
-		}
-		return true
-
-	case ConditionalEndsWith:
-		// Return true if the value ends with any of the options:
-		for _, option := range options {
-			if strings.HasSuffix(value, option) {
-				return true
-			}
-		}
-		return false
-
-	case ConditionalStartsWith:
-		// Return true if the value starts with any of the options:
-		for _, option := range options {
-			if strings.HasPrefix(value, option) {
-				return true
-			}
-		}
-		return false
-
-	case ConditionalLess:
-		// Return false if the value is greater than or equal to any of the options:
-		for _, option := range options {
-			if version.Compare(value, option, ">=") {
-				return false
-			}
-		}
-		return true
-
-	case ConditionalLessEquals:
-		// Return false if the value is greater than any of the options:
-		for _, option := range options {
-			if version.Compare(value, option, ">") {
-				return false
-			}
-		}
-		return true
-
+	case ConditionalEquals, ConditionalIncludes:
+		return compare(func(c int) bool { return c == 0 }), nil
+	case ConditionalNotEquals, ConditionalExcludes:
+		return compare(func(c int) bool { return c != 0 }), nil
 	case ConditionalGreater:
-		// Return false if the value is less than or equal to any of the options:
-		for _, option := range options {
-			if version.Compare(value, option, "<=") {
-				return false
-			}
-		}
-		return true
-
+		return compare(func(c int) bool { return c > 0 }), nil
 	case ConditionalGreaterEquals:
-		// Return false if the value is less than any of the options:
-		for _, option := range options {
-			if version.Compare(value, option, "<") {
-				return false
-			}
-		}
-		return true
-
-	case ConditionalExcludes:
-		// Return false if the value contains any of the options:
-		for _, option := range options {
-			if strings.Contains(value, option) {
-				return false
-			}
-		}
-		return true
-
-	case ConditionalIncludes:
-		// Return true if the value contains any of the options:
-		for _, option := range options {
-			if strings.Contains(value, option) {
-				return true
-			}
-		}
-		return false
-
-	case ConditionalRegex:
-		// Return true if the value matches any of the regex options:
-		for _, option := range options {
-			if matched, _ := regexp.MatchString(option, value); matched {
-				return true
-			}
-		}
-		return false
-
-	default:
-		return false
+		return compare(func(c int) bool { return c >= 0 }), nil
+	case ConditionalLess:
+		return compare(func(c int) bool { return c < 0 }), nil
+	case ConditionalLessEquals:
+		return compare(func(c int) bool { return c <= 0 }), nil
 	}
+	return false, nil
 }

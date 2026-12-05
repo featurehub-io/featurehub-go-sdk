@@ -3,8 +3,6 @@ package models
 import (
 	"fmt"
 	"strconv"
-
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
 )
 
 const (
@@ -16,36 +14,10 @@ const (
 	TypeNumber FeatureValueType = "NUMBER"
 	// TypeJSON is a serialised JSON string:
 	TypeJSON FeatureValueType = "JSON"
-
-	// TypeFeature is not real, its simply an internal signal to allow Notifiers for whole features
-	TypeFeature FeatureValueType = "__internal__feature"
 )
 
 // FeatureValueType defines model for FeatureValueType.
 type FeatureValueType string
-
-func ConvertToString(typeName FeatureValueType, raw interface{}) (string, error) {
-	val, err := ConvertValue(typeName, raw)
-
-	if err != nil {
-		return "", err
-	}
-
-	switch typeName {
-	case TypeBoolean:
-		if val.(bool) {
-			return "t", err
-		} else {
-			return "f", err
-		}
-	case TypeString, TypeJSON:
-		return val.(string), err
-	case TypeNumber:
-		return fmt.Sprintf("%v", val), err
-	default:
-		return "", errors.NewErrInvalidType("don't know what to do with this value")
-	}
-}
 
 // ConvertValue converts a raw value (as decoded from YAML, JSON, or similar) to the Go type
 // expected for the given FeatureValueType. Scalars may arrive as bool, int, int64, float64, or
@@ -57,7 +29,7 @@ func ConvertValue(typeName FeatureValueType, raw interface{}) (interface{}, erro
 		case bool:
 			return v, nil
 		case string:
-			// copy with reversing usage plugin values
+			// common spellings of true and false, including the short forms "t" and "f"
 			if v == "on" || v == "yes" || v == "y" || v == "t" {
 				return true, nil
 			}

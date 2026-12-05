@@ -2,7 +2,6 @@ package streamingclient
 
 import (
 	"bytes"
-	"context"
 	"testing"
 	"time"
 
@@ -40,7 +39,7 @@ func TestMalformedFeaturesEventDoesNotStopEventHandling(t *testing.T) {
 	client.Connect()
 
 	assert.True(t, repo.IsReady())
-	assert.True(t, repo.Boolean(context.Background(), "flag", false))
+	assert.True(t, boolFeature(repo, "flag"))
 }
 
 func TestConnectHonoursWaitForDataTimeout(t *testing.T) {

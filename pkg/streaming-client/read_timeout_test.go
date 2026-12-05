@@ -74,7 +74,7 @@ func TestStreamReceivingDataIsNotCutByReadTimeout(t *testing.T) {
 	// well past the read timeout, but data keeps arriving so the connection must stay up
 	time.Sleep(700 * time.Millisecond)
 	assert.Len(t, server.connections(), 1)
-	assert.True(t, repo.Boolean(context.Background(), "flag", false))
+	assert.True(t, boolFeature(repo, "flag"))
 }
 
 func TestStreamingClientDoesNotModifyDefaultHTTPClient(t *testing.T) {
@@ -90,18 +90,18 @@ func TestStreamingClientDoesNotModifyDefaultHTTPClient(t *testing.T) {
 
 func TestSSEReadTimeoutConfig(t *testing.T) {
 	t.Setenv("FEATUREHUB_SSE_READ_TIMEOUT", "")
-	assert.Equal(t, core.DefaultSSEReadTimeout, core.NewConfig("http://localhost", "default/env/key", nil).SSEReadTimeout())
+	assert.Equal(t, core.DefaultSSEReadTimeout, core.NewConfig("http://localhost", "default/env/*key", nil).SSEReadTimeout())
 	assert.Greater(t, core.DefaultSSEReadTimeout, 3*time.Minute)
 
 	// a Config built directly gets the default too
 	assert.Equal(t, core.DefaultSSEReadTimeout, (&core.Config{}).SSEReadTimeout())
 
 	// zero (or less) means the default
-	assert.Equal(t, core.DefaultSSEReadTimeout, core.NewConfig("http://localhost", "default/env/key", nil).WithSSEReadTimeout(0).SSEReadTimeout())
-	assert.Equal(t, core.DefaultSSEReadTimeout, core.NewConfig("http://localhost", "default/env/key", nil).WithSSEReadTimeout(-time.Second).SSEReadTimeout())
+	assert.Equal(t, core.DefaultSSEReadTimeout, core.NewConfig("http://localhost", "default/env/*key", nil).WithSSEReadTimeout(0).SSEReadTimeout())
+	assert.Equal(t, core.DefaultSSEReadTimeout, core.NewConfig("http://localhost", "default/env/*key", nil).WithSSEReadTimeout(-time.Second).SSEReadTimeout())
 
 	t.Setenv("FEATUREHUB_SSE_READ_TIMEOUT", "10m")
-	config := core.NewConfig("http://localhost", "default/env/key", nil)
+	config := core.NewConfig("http://localhost", "default/env/*key", nil)
 	assert.Equal(t, 10*time.Minute, config.SSEReadTimeout())
 
 	config.WithSSEReadTimeout(5 * time.Minute)
@@ -110,11 +110,11 @@ func TestSSEReadTimeoutConfig(t *testing.T) {
 
 func TestSSEMaxRetryDelayConfig(t *testing.T) {
 	t.Setenv("FEATUREHUB_SSE_MAX_RETRY_DELAY", "")
-	assert.Equal(t, core.DefaultSSEMaxRetryDelay, core.NewConfig("http://localhost", "default/env/key", nil).SSEMaxRetryDelay())
+	assert.Equal(t, core.DefaultSSEMaxRetryDelay, core.NewConfig("http://localhost", "default/env/*key", nil).SSEMaxRetryDelay())
 	assert.Equal(t, core.DefaultSSEMaxRetryDelay, (&core.Config{}).SSEMaxRetryDelay())
 
 	t.Setenv("FEATUREHUB_SSE_MAX_RETRY_DELAY", "2m")
-	config := core.NewConfig("http://localhost", "default/env/key", nil)
+	config := core.NewConfig("http://localhost", "default/env/*key", nil)
 	assert.Equal(t, 2*time.Minute, config.SSEMaxRetryDelay())
 
 	config.WithSSEMaxRetryDelay(30 * time.Second)

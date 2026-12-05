@@ -3,6 +3,7 @@ package pollingclient
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/core"
 	fherrors "github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -81,7 +83,8 @@ func newTestClient(active bool, mock *mockPollingService) (*FeatureHubPollingCli
 	logger := newTestLogger()
 	repo := core.NewClientFeatureHubRepository(logger)
 
-	cfg := &core.Config{Logger: logger}
+	cfg := core.NewConfig("http://localhost", "default/env/key", nil)
+	cfg.Logger = logger
 	if active {
 		cfg.ActiveRest(0)
 	} else {
@@ -317,7 +320,7 @@ func TestResponseFlattensFeatureSetsEnvironmentID(t *testing.T) {
 				{ID: "id-flag-b", Key: "flag-b", Type: models.TypeString, Value: "hello", Version: 1},
 			},
 		},
-	})
+	}, "")
 
 	fs, _, _, err := repo.GetFeature(context.TODO(), "flag-a")
 	require.NoError(t, err)
@@ -339,7 +342,7 @@ func TestResponseMultipleEnvironmentsFlattened(t *testing.T) {
 		{ID: "env-2", Features: []*models.FeatureState{
 			{ID: "id-flag-2", Key: "flag-2", Type: models.TypeString, Value: "x", Version: 1},
 		}},
-	})
+	}, "")
 
 	fs1, _, _, err := repo.GetFeature(context.TODO(), "flag-1")
 	require.NoError(t, err)
@@ -354,7 +357,7 @@ func TestResponseEmptyEnvironmentsStopsClient(t *testing.T) {
 	mock := &mockPollingService{frequency: time.Hour}
 	c, _ := newTestClient(true, mock)
 
-	c.response([]*models.FeatureEnvironmentCollection{})
+	c.response([]*models.FeatureEnvironmentCollection{}, "")
 
 	c.mu.Lock()
 	startable := c.startable
@@ -466,14 +469,32 @@ func TestFatal401And403StopClient(t *testing.T) {
 	}
 }
 
+// countFatalErrors counts the PROVIDER_ERROR events (how fatal errors are reported) config emits:
+func countFatalErrors(t *testing.T, config *core.Config) *atomic.Int32 {
+	t.Helper()
+	calls := new(atomic.Int32)
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done) })
+	go func() {
+		for {
+			select {
+			case event := <-config.EventChannel():
+				if event.EventType == openfeature.ProviderError {
+					calls.Add(1)
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+	return calls
+}
+
 func TestRejectedPollCallsFatalErrorHandler(t *testing.T) {
 	mock := &mockPollingService{frequency: time.Hour, pollErr: &HTTPError{StatusCode: 401, Message: "401"}}
 	c, _ := newTestClient(true, mock)
 
-	var calls atomic.Int32
-	c.config.WithFatalErrorHandler(func(err error, message string, details map[string]interface{}) {
-		calls.Add(1)
-	})
+	calls := countFatalErrors(t, c.config)
 
 	c.pollFunc(nil, nil)
 
@@ -486,8 +507,7 @@ func TestRejectedFirstPollDuringConnectCallsFatalErrorHandler(t *testing.T) {
 	mock := &mockPollingService{frequency: time.Hour, pollErr: &HTTPError{StatusCode: 404, Message: "404 Not Found"}}
 	c, _ := newTestClient(true, mock)
 
-	var calls atomic.Int32
-	c.config.WithFatalErrorHandler(func(error, string, map[string]interface{}) { calls.Add(1) })
+	calls := countFatalErrors(t, c.config)
 
 	c.Connect()
 
@@ -501,8 +521,7 @@ func TestRejectedResponseSeenByTwoPollsIsReportedOnce(t *testing.T) {
 	mock := &mockPollingService{frequency: time.Hour, pollErr: &HTTPError{StatusCode: 401, Message: "401"}}
 	c, _ := newTestClient(true, mock)
 
-	var calls atomic.Int32
-	c.config.WithFatalErrorHandler(func(error, string, map[string]interface{}) { calls.Add(1) })
+	calls := countFatalErrors(t, c.config)
 
 	// e.g. Connect's poll and one started by ContextChange both get the rejection
 	c.pollFunc(nil, nil)
@@ -531,4 +550,72 @@ func TestPollingConnectStopsWaitingForDataWhenClientStops(t *testing.T) {
 	c.Connect()
 
 	assert.Less(t, time.Since(start), time.Second, "Connect must not wait out WaitForData once the client has stopped")
+}
+
+func TestNextPollIsTheFullIntervalAfterThePreviousFinished(t *testing.T) {
+	mock := &slowPollingService{mockPollingService: mockPollingService{frequency: 200 * time.Millisecond}, delay: 100 * time.Millisecond}
+	c, _ := newTestClient(true, &mock.mockPollingService)
+	c.polling = mock
+
+	c.pollFunc(nil, nil) // takes 100ms; the next starts the full 200ms after it finished
+	require.Eventually(t, func() bool { return len(mock.startTimes()) == 2 }, time.Second, 5*time.Millisecond)
+	c.Close()
+
+	gap := mock.startTimes()[1].Sub(mock.startTimes()[0])
+	assert.GreaterOrEqual(t, gap, 290*time.Millisecond, "the poll's own 100ms, then the full 200ms interval")
+	assert.Less(t, gap, 380*time.Millisecond)
+}
+
+func TestNextPollAfterAFailureIsTheFullInterval(t *testing.T) {
+	mock := &slowPollingService{mockPollingService: mockPollingService{frequency: 200 * time.Millisecond,
+		pollErr: &HTTPError{StatusCode: http.StatusServiceUnavailable, Message: "503"}}, delay: 50 * time.Millisecond}
+	c, _ := newTestClient(true, &mock.mockPollingService)
+	c.polling = mock
+
+	c.pollFunc(nil, nil)
+	require.Eventually(t, func() bool { return len(mock.startTimes()) == 2 }, time.Second, 5*time.Millisecond)
+	c.Close()
+
+	assert.GreaterOrEqual(t, mock.startTimes()[1].Sub(mock.startTimes()[0]), 240*time.Millisecond, "a failed poll waits the full interval too")
+}
+
+// slowPollingService is a polling service whose polls take delay, recording when each started:
+type slowPollingService struct {
+	mockPollingService
+	delay  time.Duration
+	starts []time.Time
+}
+
+func (s *slowPollingService) Poll() error {
+	s.mu.Lock()
+	s.starts = append(s.starts, time.Now())
+	s.mu.Unlock()
+	time.Sleep(s.delay)
+	return s.mockPollingService.Poll()
+}
+
+func (s *slowPollingService) startTimes() []time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]time.Time(nil), s.starts...)
+}
+
+func TestEvery4xxStopsPolling(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusRequestTimeout, http.StatusGone, http.StatusTooManyRequests} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			mock := &mockPollingService{frequency: time.Hour, pollErr: &HTTPError{StatusCode: status, Message: http.StatusText(status)}}
+			c, _ := newTestClient(true, mock)
+
+			c.pollFunc(nil, nil)
+
+			assert.True(t, c.Stopped(), "FeatureHub's APIs never retry a 4xx, 429 included")
+			assert.ErrorIs(t, c.StopReason(), fherrors.ErrKeyRejected)
+		})
+	}
+
+	mock := &mockPollingService{frequency: time.Hour, pollErr: &HTTPError{StatusCode: http.StatusServiceUnavailable, Message: "503"}}
+	c, _ := newTestClient(true, mock)
+	c.pollFunc(nil, nil)
+	assert.False(t, c.Stopped(), "a 5xx is retried")
+	c.Close()
 }

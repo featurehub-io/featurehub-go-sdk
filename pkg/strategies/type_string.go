@@ -1,146 +1,43 @@
 package strategies
 
-import (
-	"fmt"
-	"regexp"
-	"strings"
-)
+import "strings"
 
 // TypeString is for string values (eg "something"):
 const TypeString = "STRING"
 
-// String asserts the given parameters then passes on for evaluation:
+// String matches a STRING attribute (rollout-strategies.yaml matchers.STRING): the supplied value and the options
+// (nil ones dropped) as JSToString writes them. Every conditional but NOT_EQUALS and EXCLUDES is true if ANY option
+// satisfies it; those two are true if none does (so with no options). It never returns an error.
 func String(conditional string, options []interface{}, value interface{}) (bool, error) {
-
-	// Type assert the value:
-	assertedValue, ok := value.(string)
-	if !ok {
-		return false, fmt.Errorf("Unable to assert value (%v) as string", value)
-	}
-
-	// Type assert all of the options:
-	var assertedOptions []string
-	for _, option := range options {
-		assertedOption, ok := option.(string)
-		if !ok {
-			return false, fmt.Errorf("Unable to assert value (%v) as string", option)
-		}
-		assertedOptions = append(assertedOptions, assertedOption)
-	}
-
-	return evaluateString(conditional, assertedOptions, assertedValue), nil
+	return matchString(conditional, stringValues(options), JSToString(value)), nil
 }
 
-// evaluateString makes evaluations for TypeString values:
-func evaluateString(conditional string, options []string, value string) bool {
-
-	// Make sure we have a value:
-	if len(value) == 0 {
-		return false
-	}
-
+// matchString applies conditional to the supplied string and the option strings, as STRING does (DATE, DATETIME
+// and NUMBER's string conditionals use it too):
+func matchString(conditional string, options []string, supplied string) bool {
 	switch conditional {
-
 	case ConditionalEquals:
-		// Return true if the value is equal to any of the options:
-		for _, option := range options {
-			if value == option {
-				return true
-			}
-		}
-		return false
-
+		return anyOf(options, func(o string) bool { return supplied == o })
 	case ConditionalNotEquals:
-		// Return false if the value is equal to any of the options:
-		for _, option := range options {
-			if value == option {
-				return false
-			}
-		}
-		return true
-
+		return !anyOf(options, func(o string) bool { return supplied == o })
 	case ConditionalEndsWith:
-		// Return true if the value ends with any of the options:
-		for _, option := range options {
-			if strings.HasSuffix(value, option) {
-				return true
-			}
-		}
-		return false
-
+		return anyOf(options, func(o string) bool { return strings.HasSuffix(supplied, o) })
 	case ConditionalStartsWith:
-		// Return true if the value starts with any of the options:
-		for _, option := range options {
-			if strings.HasPrefix(value, option) {
-				return true
-			}
-		}
-		return false
-
-	case ConditionalLess:
-		// Return false if the value is greater than or equal to any of the options:
-		for _, option := range options {
-			if value >= option {
-				return false
-			}
-		}
-		return true
-
-	case ConditionalLessEquals:
-		// Return false if the value is greater than any of the options:
-		for _, option := range options {
-			if value > option {
-				return false
-			}
-		}
-		return true
-
+		return anyOf(options, func(o string) bool { return strings.HasPrefix(supplied, o) })
 	case ConditionalGreater:
-		// Return false if the value is less than or equal to any of the options:
-		for _, option := range options {
-			if value <= option {
-				return false
-			}
-		}
-		return true
-
+		return anyOf(options, func(o string) bool { return compareStrings(supplied, o) > 0 })
 	case ConditionalGreaterEquals:
-		// Return false if the value is less than any of the options:
-		for _, option := range options {
-			if value < option {
-				return false
-			}
-		}
-		return true
-
-	case ConditionalExcludes:
-		// Return false if the value contains any of the options:
-		for _, option := range options {
-			if strings.Contains(value, option) {
-				return false
-			}
-		}
-		return true
-
+		return anyOf(options, func(o string) bool { return compareStrings(supplied, o) >= 0 })
+	case ConditionalLess:
+		return anyOf(options, func(o string) bool { return compareStrings(supplied, o) < 0 })
+	case ConditionalLessEquals:
+		return anyOf(options, func(o string) bool { return compareStrings(supplied, o) <= 0 })
 	case ConditionalIncludes:
-		// Return true if the value contains any of the options:
-		for _, option := range options {
-			if strings.Contains(value, option) {
-				return true
-			}
-		}
-		return false
-
+		return anyOf(options, func(o string) bool { return strings.Contains(supplied, o) })
+	case ConditionalExcludes:
+		return !anyOf(options, func(o string) bool { return strings.Contains(supplied, o) })
 	case ConditionalRegex:
-		// Return true if the value matches any of the regex options:
-		for _, option := range options {
-			if matched, _ := regexp.MatchString(option, value); matched {
-				return true
-			}
-		}
-		return false
-
-	default:
-		return false
+		return anyOf(options, func(o string) bool { return regexMatch(supplied, o) })
 	}
+	return false
 }

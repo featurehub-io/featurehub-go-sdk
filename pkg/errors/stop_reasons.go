@@ -9,10 +9,13 @@ var (
 	ErrClientClosed = stderrors.New("the client was closed")
 	// ErrServerRequestedStop - the server told the client to stop (a 236 status, or edge.stale)
 	ErrServerRequestedStop = stderrors.New("the server requested a stop")
-	// ErrKeyRejected - the server rejected the SDK key or server address (a 400, 401, 403 or 404 status)
+	// ErrKeyRejected - the server rejected the SDK key or server address (any 4xx status)
 	ErrKeyRejected = stderrors.New("the server rejected the SDK key or server address")
-	// ErrServerError - the server sent an SSE error or failure event
+	// ErrServerError - the server sent an SSE failure event
 	ErrServerError = stderrors.New("the server sent an error")
+	// ErrReconnectGaveUp - a streaming connection used up its reconnect policy's attempts, or got a status the
+	// policy does not retry (other than a 4xx, which is ErrKeyRejected)
+	ErrReconnectGaveUp = stderrors.New("the client gave up reconnecting")
 	// ErrNoEnvironments - the server returned no environments for the SDK keys when polling
 	ErrNoEnvironments = stderrors.New("the server returned no environments")
 )

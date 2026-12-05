@@ -100,53 +100,6 @@ func TestErrInvalidTypeErrorsAs(t *testing.T) {
 	assert.True(t, stderrors.As(err, &target))
 }
 
-// --- ErrNotifierNotFound ---
-
-func TestErrNotifierNotFoundWithMessage(t *testing.T) {
-	err := NewErrNotifierNotFound("my-flag/uuid-123")
-	assert.EqualError(t, err, "Notifier not found: my-flag/uuid-123")
-}
-
-func TestErrNotifierNotFoundWithoutMessage(t *testing.T) {
-	err := &ErrNotifierNotFound{}
-	assert.EqualError(t, err, "Notifier not found")
-}
-
-func TestErrNotifierNotFoundImplementsError(t *testing.T) {
-	var err error = NewErrNotifierNotFound("x")
-	assert.NotNil(t, err)
-}
-
-func TestErrNotifierNotFoundErrorsAs(t *testing.T) {
-	err := NewErrNotifierNotFound("flag/uuid")
-	var target *ErrNotifierNotFound
-	assert.True(t, stderrors.As(err, &target))
-}
-
-// --- ErrInvalidNotifierCallback ---
-
-func TestErrInvalidNotifierCallbackWithMessage(t *testing.T) {
-	err := NewErrInvalidNotifierCallback("callback is nil")
-	assert.NotEmpty(t, err.Error())
-	assert.Contains(t, err.Error(), "callback is nil")
-}
-
-func TestErrInvalidNotifierCallbackWithoutMessage(t *testing.T) {
-	err := &ErrInvalidNotifierCallback{}
-	assert.NotEmpty(t, err.Error())
-}
-
-func TestErrInvalidNotifierCallbackImplementsError(t *testing.T) {
-	var err error = NewErrInvalidNotifierCallback("x")
-	assert.NotNil(t, err)
-}
-
-func TestErrInvalidNotifierCallbackErrorsAs(t *testing.T) {
-	err := NewErrInvalidNotifierCallback("nil func")
-	var target *ErrInvalidNotifierCallback
-	assert.True(t, stderrors.As(err, &target))
-}
-
 // --- Stop reasons ---
 
 func TestNewStopReasonMatchesItsReason(t *testing.T) {

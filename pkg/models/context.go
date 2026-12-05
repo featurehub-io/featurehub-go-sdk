@@ -2,9 +2,11 @@ package models
 
 import (
 	"fmt"
+	"math"
 	"net/url"
-	"slices"
 	"strings"
+
+	"github.com/featurehub-io/featurehub-go-sdk/pkg/strategies"
 )
 
 // Context defines metadata for the client:
@@ -39,82 +41,105 @@ func (c *Context) UniqueKey() (string, bool) {
 	}
 }
 
+// ForPercentage is the part of a percentage key that attribute key gives (rollout-strategies.yaml
+// algorithm.percentage_key_for): its value as JavaScript writes it (a list's elements joined by ","), or "<none>"
+// if it is absent or JavaScript-falsy (false, 0, NaN or "").
 func (c *Context) ForPercentage(key string) string {
-	var retVal = "<none>"
-	lc := strings.ToLower(key)
-	if lc == "userkey" {
-		if c.Userkey != "" {
-			retVal = c.Userkey
-		}
-	} else if lc == "session" {
-		if c.Session != "" {
-			retVal = c.Session
-		}
-	} else if lc == "device" {
-		if c.Device != "" {
-			retVal = string(c.Device)
-		}
-	} else if lc == "platform" {
-		if c.Platform != "" {
-			retVal = string(c.Platform)
-		}
-	} else if lc == "country" {
-		if c.Country != "" {
-			retVal = string(c.Country)
-		}
-	} else if lc == "version" {
-		if c.Version != "" {
-			retVal = string(c.Version)
-		}
-	} else {
-		if val, ok := c.Custom[key]; ok {
-			// we aren't sure whats in it, but it needs to be convertable to a string
-			retVal = fmt.Sprintf("%v", val)
-		}
+	retVal := "<none>"
+	if value, ok := c.Attribute(key); ok && jsTruthy(value) {
+		retVal = strings.Join(WireValues(value), ",")
 	}
-
 	logger.Tracef("context percent: for key `%s` the value is `%s`", key, retVal)
-
 	return retVal
 }
 
+// jsTruthy is JavaScript's truthiness: false for false, 0, NaN and the empty string, true otherwise (an empty
+// list included).
+func jsTruthy(value interface{}) bool {
+	switch v := value.(type) {
+	case nil:
+		return false
+	case bool:
+		return v
+	case string:
+		return v != ""
+	}
+	if f, ok := strategies.StrictNumber(value); ok {
+		return f != 0
+	}
+	if f, ok := value.(float64); ok { // NaN
+		return !math.IsNaN(f)
+	}
+	return true
+}
+
+// wellKnownAttribute is the value of one of FeatureHub's well-known attributes, held in its own field ("" when
+// it is not set), for a name in any case, and whether name is one:
+func (c *Context) wellKnownAttribute(name string) (string, bool) {
+	switch strings.ToLower(name) {
+	case "userkey":
+		return c.Userkey, true
+	case "session":
+		return c.Session, true
+	case "device":
+		return string(c.Device), true
+	case "platform":
+		return string(c.Platform), true
+	case "country":
+		return string(c.Country), true
+	case "version":
+		return c.Version, true
+	}
+	return "", false
+}
+
+// Attribute is the value strategies match for the attribute name, and whether the context has it: a custom
+// attribute of that name, else (for userkey, session, device, platform, country and version, in any case) the
+// field, if it is set. A custom attribute with a well-known name is how a list is kept for matching (each element
+// is matched, where the field holds them joined by ","); it is sent as the field is.
+func (c *Context) Attribute(name string) (interface{}, bool) {
+	if c == nil {
+		return nil, false
+	}
+	if value, ok := c.Custom[name]; ok && value != nil {
+		return value, true
+	}
+	if value, known := c.wellKnownAttribute(name); known && value != "" {
+		return value, true
+	}
+	return nil, false
+}
+
+// WireAttributes is the context as attributes (name to the strings sent for each, see WireValue): userkey,
+// session, device, platform, country and version if they are set, and every custom attribute (a list being one
+// string per element). This is how the context is sent to a server (as query parameters, or in the x-featurehub
+// header).
+func (c *Context) WireAttributes() map[string][]string {
+	attributes := make(map[string][]string)
+	for name, value := range map[string]string{
+		"userkey":  c.Userkey,
+		"session":  c.Session,
+		"device":   string(c.Device),
+		"platform": string(c.Platform),
+		"country":  string(c.Country),
+		"version":  c.Version,
+	} {
+		if value != "" {
+			attributes[name] = []string{value}
+		}
+	}
+	for name, value := range c.Custom {
+		if values := WireValues(value); len(values) > 0 {
+			attributes[name] = values
+		}
+	}
+	return attributes
+}
+
+// GenerateHeader is the x-featurehub header for this context (see HeaderFromAttributes), sent to FeatureHub for
+// server-evaluated keys: e.g. "country=nz,userkey=fred". An empty context is "".
 func (c *Context) GenerateHeader() string {
-	parts := make([]string, 0)
-
-	if c.Userkey != "" {
-		parts = append(parts, fmt.Sprintf("userkey=%s", url.QueryEscape(c.Userkey)))
-	}
-	if c.Session != "" {
-		parts = append(parts, fmt.Sprintf("session=%s", url.QueryEscape(c.Session)))
-	}
-	if c.Device != "" {
-		parts = append(parts, fmt.Sprintf("device=%s", url.QueryEscape(string(c.Device))))
-	}
-	if c.Platform != "" {
-		parts = append(parts, fmt.Sprintf("platform=%s", url.QueryEscape(string(c.Platform))))
-	}
-	if c.Country != "" {
-		parts = append(parts, fmt.Sprintf("country=%s", url.QueryEscape(string(c.Country))))
-	}
-	if c.Version != "" {
-		parts = append(parts, fmt.Sprintf("version=%s", url.QueryEscape(c.Version)))
-	}
-	if c.Custom != nil {
-		for k, v := range c.Custom {
-			parts = append(parts, fmt.Sprintf("%s=%s", k, url.QueryEscape(fmt.Sprintf("%v", v))))
-		}
-	}
-	slices.Sort(parts)
-	var header = ""
-
-	for _, part := range parts {
-		if header != "" {
-			header += "&"
-		}
-		header += part
-	}
-
-	return header
+	return HeaderFromAttributes(c.WireAttributes())
 }
 
 // ContextDevice is the client's device type:

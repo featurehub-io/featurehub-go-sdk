@@ -32,7 +32,7 @@ var PollingServiceProvider func(
 // It supports two modes:
 //
 //   - Active (EdgeActiveRest): polls on a timer that fires at the configured interval.
-//     The interval may be shortened by a server-sent cache-control max-age header.
+//     FeatureHub may replace the interval (shorter or longer) with a pollInterval in its response.
 //   - Passive (EdgePassiveRest): polls on-demand via Poll(); subsequent calls return
 //     immediately until the cache has expired.
 type FeatureHubPollingClient struct {
@@ -46,6 +46,7 @@ type FeatureHubPollingClient struct {
 	active                  bool
 	currentTimer            *time.Timer
 	whenPollingCacheExpires time.Time
+	once                    bool  // the interval is 0: poll once, and never again (whatever a pollInterval says)
 	stopReason              error // why the client stopped, set by the first stop
 }
 
@@ -67,6 +68,7 @@ func NewPollingClient(config *core.Config, repository interfaces.InternalReposit
 		startable:               true,
 		active:                  active,
 		whenPollingCacheExpires: time.Now().Add(-time.Millisecond * 100), // expired immediately
+		once:                    config.Timeout() == 0,
 	}
 
 	c.polling = PollingServiceProvider(
@@ -76,6 +78,10 @@ func NewPollingClient(config *core.Config, repository interfaces.InternalReposit
 		c.response,
 		config.Logger,
 	)
+	// the extra headers, for a polling service that can send them (a replaced PollingServiceProvider's may not)
+	if headers, ok := c.polling.(interface{ ExtraHeaders(map[string]string) }); ok {
+		headers.ExtraHeaders(config.Headers())
+	}
 
 	return c, nil
 }
@@ -101,7 +107,7 @@ func (c *FeatureHubPollingClient) Connect() {
 	}
 }
 
-// Poll triggers an immediate poll, respecting active/passive semantics:
+// Poll triggers an immediate poll, respecting active/passive semantics (and an interval of 0, which polls once):
 //   - Active: no-op if a timer is already pending or a poll is in flight.
 //   - Passive: no-op if the cache has not yet expired.
 func (c *FeatureHubPollingClient) Poll() error {
@@ -110,6 +116,12 @@ func (c *FeatureHubPollingClient) Poll() error {
 	if !c.startable {
 		c.mu.Unlock()
 		return fherrors.NewErrBadConfig("polling stopped: the client was closed, or the server rejected the key or told it to stop")
+	}
+
+	// An interval of 0: the one poll has been made.
+	if c.once && c.whenPollingCacheExpires.Equal(neverExpires) {
+		c.mu.Unlock()
+		return nil
 	}
 
 	// Active: a timer or in-flight poll already covers the next poll.
@@ -197,14 +209,14 @@ func (c *FeatureHubPollingClient) stop() {
 	c.polling.Stop()
 }
 
-// isFatalStatus reports whether an HTTP status means polling can never succeed: a bad or unknown API key, or
-// a server address that points somewhere other than FeatureHub.
+// neverExpires is a passive cache expiry that never comes: polling once (an interval of 0).
+var neverExpires = time.Now().AddDate(1000, 0, 0)
+
+// isFatalStatus reports whether an HTTP status means polling can never succeed: any 4xx (429 included, as
+// FeatureHub's APIs never retry one) - a bad or unknown API key, or a server address that points somewhere other
+// than FeatureHub.
 func isFatalStatus(status int) bool {
-	switch status {
-	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
-		return true
-	}
-	return false
+	return status >= 400 && status < 500
 }
 
 // pollFunc performs one poll cycle and schedules the next one if appropriate.
@@ -225,7 +237,7 @@ func (c *FeatureHubPollingClient) pollFunc(resolve func(), reject func(error)) {
 			// a concurrent poll (e.g. from ContextChange) can get the same response; only the first stop reports it
 			reason := fherrors.NewStopReason(fherrors.ErrKeyRejected, fmt.Sprintf("status %d: %s", httpErr.StatusCode, httpErr.Message))
 			if c.stopFor(reason) {
-				c.config.ReportFatalError(reason, message, map[string]interface{}{"status": httpErr.StatusCode})
+				c.config.ReportStopped(reason, message, map[string]interface{}{"status": httpErr.StatusCode})
 			}
 
 			if reject != nil {
@@ -247,8 +259,9 @@ func (c *FeatureHubPollingClient) pollFunc(resolve func(), reject func(error)) {
 	// 236: the server has told us to stop (the same as SSE edge.stale). Stop for good - Connect, Poll and
 	// ContextChange will no longer poll:
 	if c.polling.Stopped() {
-		if c.stopFor(fherrors.NewStopReason(fherrors.ErrServerRequestedStop, "status 236")) {
-			c.logger.Warn("The FeatureHub server has requested that we stop polling (236)! No further updates will be received - existing data will continue to be served")
+		reason := fherrors.NewStopReason(fherrors.ErrServerRequestedStop, "status 236")
+		if c.stopFor(reason) {
+			c.config.ReportStopped(reason, "The FeatureHub server has requested that we stop polling (236)", map[string]interface{}{"status": 236})
 		}
 
 		if resolve != nil {
@@ -269,13 +282,23 @@ func (c *FeatureHubPollingClient) pollFunc(resolve func(), reject func(error)) {
 	}
 }
 
-// scheduleNextPoll sets up the timer for the next active poll, or records the
-// passive cache expiry time.
+// scheduleNextPoll sets up the timer for the next active poll, or records the passive cache expiry time: the full
+// polling interval (or FeatureHub's pollInterval that replaced it) after this poll finished, whether it
+// succeeded or failed, so a failure never becomes a tight retry loop.
 func (c *FeatureHubPollingClient) scheduleNextPoll(
 	resolve func(),
 	reject func(error),
 ) {
 	frequency := c.polling.Frequency()
+
+	if c.once {
+		// a polling interval of 0 polls once: no timer, and the passive cache never expires (a pollInterval from the
+		// server doesn't change that)
+		c.mu.Lock()
+		c.whenPollingCacheExpires = neverExpires
+		c.mu.Unlock()
+		return
+	}
 
 	if c.active && frequency > 0 {
 		c.mu.Lock()
@@ -314,11 +337,11 @@ func (c *FeatureHubPollingClient) scheduleNextPoll(
 
 // response is the callback invoked by PollingBase with a decoded server response.
 // It flattens features from all environments and pushes them to the repository.
-func (c *FeatureHubPollingClient) response(environments []*models.FeatureEnvironmentCollection) {
+func (c *FeatureHubPollingClient) response(environments []*models.FeatureEnvironmentCollection, header string) {
 	if len(environments) == 0 {
 		reason := fherrors.NewStopReason(fherrors.ErrNoEnvironments, "")
 		if c.stopFor(reason) {
-			c.config.ReportFatalError(reason, "No environments returned, stopping polling.", nil)
+			c.config.ReportStopped(reason, "No environments returned, stopping polling.", nil)
 		}
 		return
 	}
@@ -331,5 +354,5 @@ func (c *FeatureHubPollingClient) response(environments []*models.FeatureEnviron
 		}
 	}
 
-	c.repository.ProcessFeatures(features)
+	interfaces.ProcessFeaturesFor(c.repository, header, features)
 }

@@ -1,56 +1,36 @@
 package strategies
 
-import "fmt"
-
 // TypeBoolean is for true/false values:
 const TypeBoolean = "BOOLEAN"
 
-// Boolean asserts the given parameters then passes on for evaluation:
-func Boolean(conditional string, options []interface{}, value interface{}) (bool, error) {
-
-	// Type assert the value:
-	assertedValue, ok := value.(bool)
-	if !ok {
-		return false, fmt.Errorf("Unable to assert value (%v) as bool", value)
+// toBool is a value as a BOOLEAN attribute reads it: a bool as it is, anything else true only if JSToString writes
+// it as exactly "true" (so "TRUE", "1" and "yes" are false).
+func toBool(value interface{}) bool {
+	if b, ok := value.(bool); ok {
+		return b
 	}
-
-	// Type assert all of the options:
-	var assertedOptions []bool
-	for _, option := range options {
-		assertedOption, ok := option.(bool)
-		if !ok {
-			return false, fmt.Errorf("Unable to assert value (%v) as bool", option)
-		}
-		assertedOptions = append(assertedOptions, assertedOption)
-	}
-
-	return evaluateBoolean(conditional, assertedOptions, assertedValue), nil
+	return JSToString(value) == "true"
 }
 
-// evaluateBoolean makes evaluations for TypeBoolean values:
-func evaluateBoolean(conditional string, options []bool, value bool) bool {
-
-	switch conditional {
-
-	case ConditionalEquals:
-		// Return true if the value is equal to any of the options:
-		for _, option := range options {
-			if value == option {
-				return true
-			}
+// Boolean matches a BOOLEAN attribute (rollout-strategies.yaml matchers.BOOLEAN): EQUALS and NOT_EQUALS compare the
+// supplied value with the FIRST option (nil ones dropped; the rest are ignored), both read by toBool. No options,
+// or any other conditional, never matches. It never returns an error.
+func Boolean(conditional string, options []interface{}, value interface{}) (bool, error) {
+	var first interface{}
+	for _, option := range options {
+		if option != nil {
+			first = option
+			break
 		}
-		return false
-
-	case ConditionalNotEquals:
-		// Return false if the value is equal to any of the options:
-		for _, option := range options {
-			if value == option {
-				return false
-			}
-		}
-		return true
-
-	default:
-		return false
 	}
+	if first == nil {
+		return false, nil
+	}
+	switch conditional {
+	case ConditionalEquals:
+		return toBool(value) == toBool(first), nil
+	case ConditionalNotEquals:
+		return toBool(value) != toBool(first), nil
+	}
+	return false, nil
 }

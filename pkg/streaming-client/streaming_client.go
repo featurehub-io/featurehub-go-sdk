@@ -1,10 +1,12 @@
 package streamingclient
 
 import (
+	"bytes"
 	"context"
 	goerrors "errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/core"
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/interfaces"
+	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
 	"github.com/launchdarkly/eventsource"
 	"github.com/sirupsen/logrus"
 )
@@ -20,7 +23,7 @@ import (
 type StreamingClient struct {
 	events            chan eventsource.Event // events received from the SSE stream, closed when the stream ends
 	config            *core.Config
-	fatalErrorHandler atomic.Pointer[interfaces.ErrorFunc] // overrides the config's handler if set with WithFatalErrorHandler
+	fatalErrorHandler atomic.Pointer[interfaces.ErrorFunc] // if set with WithFatalErrorHandler, also told of errors that stop the client
 	isRunning         atomic.Bool
 	stopped           atomic.Bool
 	stopReason        atomic.Pointer[error] // why the client stopped, set by the first stop
@@ -28,18 +31,14 @@ type StreamingClient struct {
 	// eventsource library watches the request context and, when it is cancelled, closes the stream (so it will
 	// not reconnect), aborts any connection or reconnect in progress, and closes the events channel.
 	cancelRequest context.CancelFunc
+	done          <-chan struct{} // closed when the request is cancelled (nil: never), ending a reconnect wait
 	logger        *logrus.Logger
 	repository    interfaces.InternalRepository
+	policy        core.ReconnectPolicy // how the stream reconnects (see handleStreamError)
+	attempts      atomic.Int32         // consecutive failed connections since one last delivered a FeatureHub event
+	tracker       *connectionTracker   // follows each connection, for the short-connection rule
+	serverRetry   atomic.Int64         // the server's SSE retry: delay (a time.Duration), zero if it sent none
 }
-
-// sseJitterRatio randomly reduces each reconnect delay by up to this proportion, so that many clients do not
-// all reconnect at the same moment after an outage:
-const sseJitterRatio = 0.5
-
-// sseResponseHeaderTimeout is how long to wait for the server to answer a connection attempt. The read timeout
-// only applies once the response has started, so without this a server that accepts the connection but never
-// answers would block Connect forever:
-const sseResponseHeaderTimeout = 30 * time.Second
 
 // headerTimeoutTransport limits how long a request waits for the response headers, and then lets the body (the
 // long-lived stream) run without a limit. It sends each request through whatever http.DefaultTransport is at the
@@ -90,9 +89,96 @@ func (b *cancelOnClose) Close() error {
 	return err
 }
 
-// sseHTTPClient is used by all streaming clients. It has no overall timeout (the stream is long lived), only a
-// limit on waiting for the response headers:
-var sseHTTPClient = &http.Client{Transport: headerTimeoutTransport{timeout: sseResponseHeaderTimeout}}
+// eventStreamTransport turns a 200 response with a Content-Type other than text/event-stream into an error (one with
+// none is the stream), so it is retried with a backoff like a network error. Without it, a gateway, proxy or captive portal
+// answering with an HTML page would look like a stream that opens and ends at once. tracker (if set) is told when
+// each request is sent, when its stream opens and ends, and of each FeatureHub event it delivers (see eventWatcher
+// and connectionTracker).
+type eventStreamTransport struct {
+	next    http.RoundTripper
+	tracker *connectionTracker
+}
+
+func (t eventStreamTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.tracker != nil {
+		// the short-connection threshold runs from the request, so a server slow to answer can't make a long
+		// connection look short
+		t.tracker.requestSent()
+	}
+	resp, err := t.next.RoundTrip(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return resp, err
+	}
+	// a 200 with no Content-Type is taken as the stream; only one with another type is a failed connection (the
+	// protocol's featurehub_edge.streaming.not_an_event_stream)
+	contentType := resp.Header.Get("Content-Type")
+	if mediaType, _, parseErr := mime.ParseMediaType(contentType); contentType != "" && (parseErr != nil || mediaType != "text/event-stream") {
+		resp.Body.Close()
+		return nil, fmt.Errorf("%s answered with Content-Type %q, not an event stream", req.URL.Host, contentType)
+	}
+	if t.tracker != nil {
+		t.tracker.streamOpened()
+		resp.Body = &eventWatcher{ReadCloser: resp.Body, tracker: t.tracker}
+	}
+	return resp, nil
+}
+
+// healthyEvents are the FeatureHub events that show a connection is working, resetting the count of consecutive
+// failed connections (once the connection has lasted the short-connection threshold). bye is one: Edge sends it
+// whenever it closes a connection itself, including one that delivered nothing else because the Last-Event-ID was
+// current. Not error or failure, so a server that answers and then drops the connection still backs off.
+var healthyEvents = map[string]bool{
+	string(models.SSEAck): true, string(models.FHFeatures): true, string(models.FHFeature): true,
+	string(models.FHDeleteFeature): true, string(models.FHConfig): true, string(models.SSEBye): true,
+}
+
+// eventWatcher tells the tracker of each "event:" line naming a healthyEvents event as the stream is read, and
+// when the stream ends. It watches the body rather than the events the library delivers because the library
+// reports the stream ending on its own goroutine, possibly before the events before it have been handled: the body
+// is read before either.
+type eventWatcher struct {
+	io.ReadCloser
+	tracker *connectionTracker
+	line    []byte // the start of the current line (only the start is needed)
+}
+
+// maxWatchedLine is as much of a line as eventWatcher keeps: enough for "event: delete_feature".
+const maxWatchedLine = 64
+
+func (w *eventWatcher) Read(p []byte) (int, error) {
+	n, err := w.ReadCloser.Read(p)
+	for _, b := range p[:n] {
+		if b == '\n' || b == '\r' {
+			w.endLine()
+		} else if len(w.line) < maxWatchedLine {
+			w.line = append(w.line, b)
+		}
+	}
+	if err != nil {
+		w.tracker.bodyEnded()
+	}
+	return n, err
+}
+
+func (w *eventWatcher) Close() error {
+	w.tracker.bodyEnded()
+	return w.ReadCloser.Close()
+}
+
+func (w *eventWatcher) endLine() {
+	if name, ok := bytes.CutPrefix(w.line, []byte("event:")); ok && healthyEvents[string(bytes.TrimPrefix(name, []byte(" ")))] {
+		w.tracker.healthy()
+	}
+	w.line = w.line[:0]
+}
+
+// sseHTTPClient is the HTTP client of a streaming client. It has no overall timeout (the stream is long lived),
+// only a limit on waiting for the response headers (connectTimeout: the read timeout only applies once the
+// response has started, so without it a server that accepts the connection but never answers would block Connect
+// forever); it only accepts an event stream, and tells tracker (if set) about each connection:
+func sseHTTPClient(connectTimeout time.Duration, tracker *connectionTracker) *http.Client {
+	return &http.Client{Transport: eventStreamTransport{next: headerTimeoutTransport{timeout: connectTimeout}, tracker: tracker}}
+}
 
 // eventsourceLogger sends the eventsource library's connection messages (e.g. reconnects) to the debug log:
 type eventsourceLogger struct {
@@ -128,6 +214,13 @@ func NewStreamingClient(config *core.Config, repository interfaces.InternalRepos
 		config:     config,
 		logger:     config.Logger,
 		repository: repository,
+		policy:     config.ReconnectPolicy(),
+	}
+	client.tracker = newConnectionTracker(func() { client.attempts.Store(0) }, client.logger)
+
+	if readTimeout := config.SSEReadTimeout(); readTimeout <= core.QuietConnectionLimit {
+		client.logger.WithField("read_timeout", readTimeout).Warnf("The streaming read timeout should be more than %s: "+
+			"FeatureHub may send nothing for that long, so quiet connections will time out and back off", core.QuietConnectionLimit)
 	}
 
 	// Report that we're starting:
@@ -142,23 +235,29 @@ func NewStreamingClient(config *core.Config, repository interfaces.InternalRepos
 		return nil, err
 	}
 	client.cancelRequest = cancelRequest
+	client.done = requestContext.Done()
+	// the extra headers go with every connection and reconnection (the library reuses this request)
+	for name, value := range config.Headers() {
+		if !models.ProtocolHeader(name) { // x-featurehub and Last-Event-ID are the SDK's own
+			req.Header.Set(name, value)
+		}
+	}
 
 	// Subscribe to the stream. The read timeout means a dead connection is detected and reconnected (with the
-	// Last-Event-ID) rather than blocking forever. Reconnects back off exponentially (with jitter) up to the
-	// configured maximum delay:
+	// Last-Event-ID) rather than blocking forever. The reconnect policy's delay is waited in handleStreamError, so
+	// the library's own delay is zero (or the server's retry: delay, which handleStreamError allows for):
 	stream, err := eventsource.SubscribeWithRequestAndOptions(req,
-		eventsource.StreamOptionHTTPClient(sseHTTPClient),
+		eventsource.StreamOptionHTTPClient(sseHTTPClient(config.SSEConnectTimeout(), client.tracker)),
 		eventsource.StreamOptionReadTimeout(config.SSEReadTimeout()),
-		eventsource.StreamOptionUseBackoff(config.SSEMaxRetryDelay()),
-		eventsource.StreamOptionUseJitter(sseJitterRatio),
+		eventsource.StreamOptionInitialRetry(0),
 		eventsource.StreamOptionErrorHandler(client.handleStreamError),
 		eventsource.StreamOptionLogger(eventsourceLogger{logger: client.logger}),
 	)
 	if err != nil {
-		// A status that means we must never connect (236, or a rejected key or server address) stops the client,
-		// which is returned so that it stays stopped (Connect then returns ErrEdgeStopped with the reason). Any
-		// other error can be retried by connecting again:
-		if subscriptionErr, stop := stopStatus(err); stop {
+		// A status the reconnect policy does not retry (by default a 4xx: a rejected key or server address) stops
+		// the client, which is returned so that it stays stopped (Connect then returns ErrEdgeStopped with the
+		// reason). Any other error can be retried by connecting again:
+		if subscriptionErr, stop := client.stopStatus(err); stop {
 			client.stopForStatus(subscriptionErr)
 			return client, nil
 		}
@@ -176,17 +275,22 @@ func (c *StreamingClient) ContextChange(header string) {
 	// empty
 }
 
-// reportFatalError passes an error that has stopped the client to the handler set on this client, or else to the
-// config (its handler, or a log if it has none). The config is checked each time so that a handler added after
-// Connect is used. Handlers run on their own goroutine, as the config does, so they never run inside Connect. The
-// SDK never stops the host process:
+// reportFatalError reports an error that has stopped the client: to the config (which marks the provider stale,
+// or fatal if it has no features yet), and to the handler set on this client, if any (on its own goroutine, so it
+// never runs inside Connect). The SDK never stops the host process:
 func (c *StreamingClient) reportFatalError(err error, message string, details map[string]interface{}) {
 	if override := c.fatalErrorHandler.Load(); override != nil {
 		go (*override)(err, message, details)
-	} else if c.config != nil {
-		c.config.ReportFatalError(err, message, details)
+	}
+	c.reportServerStop(err, message, details)
+}
+
+// reportServerStop tells the config that the client has stopped for good (see Config.ReportStopped):
+func (c *StreamingClient) reportServerStop(reason error, message string, details map[string]interface{}) {
+	if c.config != nil {
+		c.config.ReportStopped(reason, message, details)
 	} else {
-		c.logger.WithError(err).WithFields(details).Error(message)
+		c.logger.WithError(reason).WithFields(details).Warn(message)
 	}
 }
 
@@ -216,7 +320,7 @@ func (c *StreamingClient) Connect() {
 }
 
 // Close shuts down the SSE connection and event handlers. A closed client cannot be connected again. The
-// client also closes itself if the server tells it to stop (edge.stale, or a 236 status), rejects the key or
+// client also closes itself if the server tells it to stop (edge.stale), rejects the key or
 // server address, or sends an error or failure event.
 func (c *StreamingClient) Close() {
 	c.stop(errors.ErrClientClosed)

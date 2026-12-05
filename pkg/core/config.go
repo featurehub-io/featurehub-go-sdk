@@ -1,36 +1,46 @@
 package core
 
 import (
-	"context"
+	goerrors "errors"
 	"fmt"
-	"os"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/featurehub-io/featurehub-go-sdk/internal/limits"
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/interfaces"
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/usage"
+	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/sirupsen/logrus"
 )
 
 const defaultLogLevel = logrus.InfoLevel
 
 // DefaultSSEReadTimeout is how long a streaming connection may go without data before reconnecting. FeatureHub
-// holds an idle connection open (e.g. when the Last-Event-ID is current) for around 3 minutes before sending
-// "bye", so the default is longer than that.
-const DefaultSSEReadTimeout = 4 * time.Minute
+// Edge may hold a connection open with nothing to send (when the Last-Event-ID is current) for up to 5 minutes
+// before sending "bye", so the default is longer than that (the protocol's
+// featurehub_edge.streaming.last_event_id.quiet_connections).
+const DefaultSSEReadTimeout = 6 * time.Minute
 
-// DefaultSSEMaxRetryDelay is the longest a streaming connection waits before reconnecting. The delay doubles on
-// each consecutive failed reconnect until it reaches this.
-const DefaultSSEMaxRetryDelay = time.Minute
+// QuietConnectionLimit is how long FeatureHub Edge may keep a streaming connection open with nothing to send. A
+// read timeout of this or less drops healthy connections, so one is logged as a warning.
+const QuietConnectionLimit = 5 * time.Minute
 
-// DefaultCloseTimeout is the longest Close waits for usage sends in progress, or for another Close, to finish.
-const DefaultCloseTimeout = usage.DefaultCloseTimeout
+// DefaultSSEConnectTimeout is how long opening a streaming connection may take (until the response headers
+// arrive) before the attempt fails.
+const DefaultSSEConnectTimeout = 30 * time.Second
 
-// Config defines parameters for the repository:
+// DefaultCloseTimeout is the longest Shutdown waits for interceptors being closed, or for another Close, to finish.
+const DefaultCloseTimeout = 5 * time.Second
+
+// eventBufferSize is how many provider events can wait for OpenFeature to read them before more are dropped:
+const eventBufferSize = 256
+
+// Config is a FeatureHub OpenFeature provider and its configuration (see interfaces.FeatureHubConfig). Make one
+// with client.New, set its options, and register it with OpenFeature, which calls Init and Shutdown.
 type Config struct {
 	LogLevel          logrus.Level // Logging level (default is "info")
 	Logger            *logrus.Logger
@@ -39,18 +49,54 @@ type Config struct {
 	ServerAddress     string                    // FeatureHub API endpoint
 	WaitForData       *time.Duration            // if set, how long a repository will wait before aborting connection attempt
 	repoMu            sync.Mutex                // makes setting, creating and discarding state take turns; taken after edgeMu, never before
-	state             atomic.Pointer[repoState] // the repository and its usage adapter, set once (nil before first use and once closed)
-	closeDone         chan struct{}             // made by the first Close (under edgeMu) and closed when it has finished
-	closeTimeout      time.Duration             // the longest Close waits for work in progress; DefaultCloseTimeout if zero or less
+	state             atomic.Pointer[repoState] // the repository, set once (nil before first use and once closed)
+	closeDone         chan struct{}             // made by the first Shutdown (under edgeMu) and closed when it has finished
+	closeTimeout      time.Duration             // the longest Shutdown waits for work in progress; DefaultCloseTimeout if zero or less
 	EdgeProvider      EdgeProviderFunc
-	fatalErrorHandler atomic.Pointer[interfaces.ErrorFunc] // A user-provided handler func for fatal asynchronous errors, read by edge clients' goroutines
-	requestedEdgeType atomic.Value                         // models.EdgeType, written under edgeMu but read by usage plugin goroutines
-	timeout           time.Duration                        // timeout if using polling
-	sseReadTimeout    time.Duration                        // how long a streaming connection may go without receiving data before reconnecting
-	sseMaxRetryDelay  time.Duration                        // the longest delay between streaming reconnect attempts
-	edgeMu            sync.Mutex                           // guards client, and makes Connect, Build, Close and the edge type changes take turns
+	requestedEdgeType atomic.Value      // models.EdgeType, written under edgeMu but read lock-free by feature reads
+	timeout           time.Duration     // timeout if using polling
+	sseReadTimeout    time.Duration     // how long a streaming connection may go without receiving data before reconnecting
+	sseConnectTimeout time.Duration     // how long opening a streaming connection may take
+	modeInCode        bool              // Streaming, ActiveRest or PassiveRest was called, so the environment's mode is not used
+	environmentError  error             // why the mode or interval from the environment can't be used, if it can't
+	reconnectPolicy   ReconnectPolicy   // how a streaming connection reconnects
+	headers           map[string]string // extra headers sent to FeatureHub with every request
+	edgeMu            sync.Mutex        // guards client, and makes Init, Shutdown and the edge type changes take turns
 	client            interfaces.EdgeClient
 	closed            atomic.Bool
+	events            chan openfeature.Event              // provider events, read by OpenFeature (EventChannel)
+	readyMu           sync.Mutex                          // guards announceReady, and closing ready
+	ready             chan struct{}                       // closed when the repository first has features
+	announceReady     bool                                // an Init gave up waiting, so becoming ready is announced with an event
+	contextAttributes atomic.Pointer[map[string][]string] // the active context, for a source that is sent it (nil if none)
+	context           singleContext                       // the one active context, for a source that is sent it
+	failed            atomic.Bool                         // the source rejected the provider before it had features: evaluations are PROVIDER_FATAL
+	initsRunning      atomic.Int32                        // Inits in progress
+	staleMu           sync.Mutex                          // guards pendingStale
+	pendingStale      *openfeature.Event                  // a PROVIDER_STALE that happened during Init, emitted once it has returned
+	// Snapshot, if set, makes the provider get its features from a snapshot server (your own server re-serving
+	// FeatureHub's features, see the snapshot package) instead of from FeatureHub: ServerAddress and SDKKey must
+	// then be empty. Set it before the provider is registered.
+	Snapshot *SnapshotOptions
+}
+
+// SnapshotOptions configures a provider that gets its features from a snapshot server (the featuresUrl of the
+// feature snapshot protocol) rather than from FeatureHub. It polls (ActiveRest) or refreshes on read (PassiveRest),
+// at the interval given to those; streaming is not supported.
+type SnapshotOptions struct {
+	// URL is the snapshot server's endpoint, which may already have query parameters.
+	URL string
+	// SendContext sends the evaluation context given to Init as query parameters, so the server evaluates the
+	// features for it (the context of each evaluation is then not used). Otherwise no context is sent, the server
+	// must serve the features with their strategies (snapshot.WithStrategiesWithoutContext), and they are evaluated here for
+	// each evaluation's context.
+	SendContext bool
+	// Headers are sent with every request (e.g. authentication).
+	Headers map[string]string
+	// RequestTimeout limits each whole request; zero is no limit.
+	RequestTimeout time.Duration
+	// HTTPClient is the client requests are made with; nil is http.DefaultClient.
+	HTTPClient *http.Client
 }
 
 // NewConfig returns a configured Config:
@@ -59,73 +105,107 @@ func NewConfig(serverAddress, sdkKey string, edgeProvider EdgeProviderFunc) *Con
 	logger := logrus.New()
 	logger.SetLevel(defaultLogLevel)
 
-	// inspect environment variables to see if we are being signalled about what client to use
-	var defaultEdge models.EdgeType = models.EdgeStreaming
-	var timeout time.Duration = 0
-
-	if os.Getenv("FEATUREHUB_POLLING_INTERVAL") != "" {
-		defaultEdge = models.EdgeActiveRest
-		timeout = EnvOrDefaultDuration("FEATUREHUB_POLLING_INTERVAL", 3*time.Minute)
-	}
-
-	if os.Getenv("FEATUREHUB_POLLING_PASSIVE") != "" {
-		defaultEdge = models.EdgePassiveRest
+	// the mode and interval, unless they are set in code (see modeFromEnvironment)
+	defaultEdge, timeout, environmentError := modeFromEnvironment(logger)
+	if limits.TestPolling {
+		logger.Warn("FEATUREHUB_TEST_POLLING is on: the 5 second minimum polling interval is off. Only use it in tests")
 	}
 
 	config := &Config{
-		LogLevel:         defaultLogLevel,
-		Logger:           logger,
-		SDKKey:           sdkKey,
-		ServerAddress:    serverAddress,
-		EdgeProvider:     edgeProvider,
-		timeout:          timeout,
-		sseReadTimeout:   EnvOrDefaultDuration("FEATUREHUB_SSE_READ_TIMEOUT", DefaultSSEReadTimeout),
-		sseMaxRetryDelay: EnvOrDefaultDuration("FEATUREHUB_SSE_MAX_RETRY_DELAY", DefaultSSEMaxRetryDelay),
+		LogLevel:          defaultLogLevel,
+		Logger:            logger,
+		SDKKey:            sdkKey,
+		ServerAddress:     serverAddress,
+		EdgeProvider:      edgeProvider,
+		timeout:           timeout,
+		sseReadTimeout:    EnvOrDefaultDuration(EnvSSEReadTimeout, DefaultSSEReadTimeout),
+		sseConnectTimeout: EnvOrDefaultDuration(EnvSSEConnectTimeout, DefaultSSEConnectTimeout),
+		reconnectPolicy:   DefaultReconnectPolicy(),
+		environmentError:  environmentError,
+		events:            make(chan openfeature.Event, eventBufferSize),
+		ready:             make(chan struct{}),
 	}
+	config.reconnectPolicy.NetworkErrorDelay = EnvOrDefaultDuration(EnvSSEInitialRetryDelay, DefaultReconnectNetworkErrorDelay)
+	config.reconnectPolicy.MaxDelay = EnvOrDefaultDuration(EnvSSEMaxRetryDelay, DefaultSSEMaxRetryDelay)
+	config.reconnectPolicy.Multiplier = envOrDefaultMultiplier(EnvSSEBackoffMultiplier, DefaultReconnectMultiplier)
 	config.requestedEdgeType.Store(defaultEdge)
 	return config
 }
 
-// repoState is a config's repository and its usage adapter. It is never changed once published:
+// modeFromEnvironment is the mode and polling interval FEATUREHUB_CONNECT_TYPE and FEATUREHUB_CONNECT_INTERVAL
+// choose (the protocol's providers.environment_variables.mode_selection), used unless the mode is set in code:
+//   - FEATUREHUB_CONNECT_TYPE=active or passive: active or passive polling, at FEATUREHUB_CONNECT_INTERVAL, which
+//     is then required (there is no default interval)
+//   - FEATUREHUB_CONNECT_TYPE=streaming: streaming (FEATUREHUB_CONNECT_INTERVAL is not used)
+//   - only FEATUREHUB_CONNECT_INTERVAL: active polling at that interval
+//   - neither: streaming
+//
+// The error, if not nil, is why they can't be used (an unknown type, an interval that isn't a duration, or polling
+// without an interval): Validate returns it unless the mode is set in code. An interval between 0 and 5s fails
+// Validate as one set in code does.
+func modeFromEnvironment(logger *logrus.Logger) (models.EdgeType, time.Duration, error) {
+	connectType, typeSet := envSetting(EnvConnectType)
+	rawInterval, intervalSet := envSetting(EnvConnectInterval)
+
+	interval := func() (time.Duration, error) {
+		if !intervalSet {
+			return 0, nil
+		}
+		value, err := ParseDuration(rawInterval)
+		if err != nil {
+			return 0, errors.NewErrBadConfig(fmt.Sprintf("%s: %v", EnvConnectInterval, err))
+		}
+		return value, nil
+	}
+
+	if !typeSet {
+		if !intervalSet {
+			return models.EdgeStreaming, 0, nil
+		}
+		value, err := interval()
+		return models.EdgeActiveRest, value, err
+	}
+
+	var edgeType models.EdgeType
+	switch strings.ToLower(connectType) {
+	case "streaming":
+		if intervalSet {
+			logger.Warnf("%s is not used when streaming (%s=%s)", EnvConnectInterval, EnvConnectType, connectType)
+		}
+		return models.EdgeStreaming, 0, nil
+	case "active":
+		edgeType = models.EdgeActiveRest
+	case "passive":
+		edgeType = models.EdgePassiveRest
+	default:
+		return models.EdgeStreaming, 0, errors.NewErrBadConfig(fmt.Sprintf("%s=%q: it must be active, passive or streaming", EnvConnectType, connectType))
+	}
+	if !intervalSet {
+		return edgeType, 0, errors.NewErrBadConfig(fmt.Sprintf("%s=%s requires a polling interval: set %s, or call ActiveRest or PassiveRest with one", EnvConnectType, connectType, EnvConnectInterval))
+	}
+	value, err := interval()
+	return edgeType, value, err
+}
+
+// repoState is a config's repository. It is never changed once published:
 type repoState struct {
 	repository *ClientFeatureHubRepository
-	adapter    *usage.Adapter
 }
 
-// passiveRestPollPlugin triggers a passive-REST poll whenever a usage event is emitted.
-type passiveRestPollPlugin struct {
-	config *Config
-}
-
-func (p *passiveRestPollPlugin) DefaultPluginAttributes() usage.ContextRecord { return nil }
-func (p *passiveRestPollPlugin) CanSendAsync() bool                           { return true }
-func (p *passiveRestPollPlugin) Close()                                       {}
-
-func (p *passiveRestPollPlugin) Send(ctx context.Context, _ usage.UsageEvent) context.Context {
-	// a lock-free fast path, so events outside passive mode never take edgeMu; passiveEdgeClient checks again under
+// pollIfPassive is called when the provider evaluates a known feature. In passive REST mode it asks the edge client to poll,
+// which it only does once the cache has expired, so the features stay fresh without the host polling. It runs on
+// its own goroutine, so a feature read never waits for edgeMu.
+func (c *Config) pollIfPassive() {
+	// a lock-free fast path, so reads outside passive mode never take edgeMu; passiveEdgeClient checks again under
 	// the lock, as the edge type may change in between
-	if p.config.EdgeType() != models.EdgePassiveRest {
-		return ctx
+	if c.EdgeType() != models.EdgePassiveRest {
+		return
 	}
-	if client := p.config.passiveEdgeClient(); client != nil {
-		client.Poll() //nolint:errcheck
-	}
-	return ctx
-}
-
-// Build - this is only relevant for Server Evaluated functionality. It pairs a single context with a single edge connection.
-// you can have multiple connections ONLY if you have multiple instances of Config. All state is being evaluated on the server,
-// no strategies are being sent back to the client.
-func (c *Config) Build(context *models.Context) (interfaces.FeatureHubConfig, error) {
-	if c.closed.Load() {
-		return nil, errors.NewErrConfigClosed()
-	}
-	if c.ClientEvaluated() {
-		return c, nil
-	}
-
-	// connect sends the header to an existing client, or makes and connects one, and reports a stopped client
-	return c.connect(new(context.GenerateHeader()))
+	go func() {
+		if client := c.passiveEdgeClient(); client != nil {
+			client.Poll() //nolint:errcheck
+		}
+	}()
 }
 
 // SetRepository gives the config the repository to use, which must be done before anything else uses the config
@@ -150,36 +230,36 @@ func (c *Config) SetRepository(repository *ClientFeatureHubRepository) error {
 	return nil
 }
 
-// useRepository publishes the repository with a new usage adapter. repoMu must be held:
+// useRepository publishes the repository, telling it to report readiness and changes as provider events. repoMu
+// must be held:
 func (c *Config) useRepository(repository *ClientFeatureHubRepository) *repoState {
-	adapter := usage.NewAdapter(repository, c.Logger)
-	adapter.RegisterPlugin(&passiveRestPollPlugin{config: c})
-	state := &repoState{repository: repository, adapter: adapter}
+	repository.setListener(&repositoryListener{ready: c.featuresReady, changed: c.featuresChanged, contextFeatures: c.contextFeatures})
+	state := &repoState{repository: repository}
 	c.state.Store(state)
 	return state
 }
 
-// repo returns the repository and its usage adapter, creating them on first use, or nils if the config is closed.
-// Reading them takes no lock. Callers use the returned values, which stay usable even if Close runs meanwhile:
-func (c *Config) repo() (*ClientFeatureHubRepository, *usage.Adapter) {
+// repo returns the repository, creating it on first use, or nil if the config is closed. Reading it takes no
+// lock. Callers use the returned value, which stays usable even if Close runs meanwhile:
+func (c *Config) repo() *ClientFeatureHubRepository {
 	if state := c.state.Load(); state != nil {
-		return state.repository, state.adapter
+		return state.repository
 	}
 	if c.closed.Load() {
-		return nil, nil
+		return nil
 	}
 
 	c.repoMu.Lock()
 	defer c.repoMu.Unlock()
 	// Close sets closed before it takes repoMu, so a repository made here is always discarded and closed by it
 	if c.closed.Load() {
-		return nil, nil
+		return nil
 	}
 	state := c.state.Load()
 	if state == nil {
 		state = c.useRepository(NewClientFeatureHubRepository(c.Logger))
 	}
-	return state.repository, state.adapter
+	return state.repository
 }
 
 // passiveEdgeClient returns the edge client if it is a passive-REST one, or nil. The edge type and client are
@@ -201,13 +281,13 @@ func (c *Config) closeEdge() {
 	}
 }
 
-// Close shuts down the edge client, releases all interceptors and plugins, nils all
-// internal references, and marks the config as closed. Idempotent: a Close while another is running waits for it
-// to finish, so plugins have flushed when any Close returns. Plugins and interceptors are closed without any lock
-// held, so their Close may call back into the config (which is then closed). Waits are bounded by CloseTimeout
-// (logged when it runs out), so a stuck usage Send, or a plugin calling Close from its own Close or Send, delays
-// Close by at most that long rather than hanging it.
-func (c *Config) Close() {
+// Shutdown (called by OpenFeature when the provider is replaced or shut down) closes the edge client, releases all
+// interceptors, nils all internal references, and marks the config as closed: it cannot be initialised again.
+// Idempotent: a Shutdown while another is running waits for it to finish, so interceptors have been closed when
+// any Shutdown returns. Interceptors are closed without any lock held, so their Close may call back into the
+// config (which is then closed). Waits are bounded by CloseTimeout (logged when it runs out), so an interceptor
+// calling Shutdown from its own Close delays Shutdown by at most that long rather than hanging it.
+func (c *Config) Shutdown() {
 	timeout := c.CloseTimeout()
 	c.edgeMu.Lock()
 	if c.closed.Load() {
@@ -219,7 +299,7 @@ func (c *Config) Close() {
 			select {
 			case <-done:
 			case <-timer.C:
-				c.Logger.WithField("timeout", timeout).Warn("another Close was still running when the timeout ran out")
+				c.Logger.WithField("timeout", timeout).Warn("another Shutdown was still running when the timeout ran out")
 			}
 		}
 		return
@@ -236,30 +316,31 @@ func (c *Config) Close() {
 	c.edgeMu.Unlock()
 
 	if state != nil {
-		// the adapter first, so no more usage events reach the plugins once the interceptors start closing
-		state.adapter.CloseWithin(timeout)
 		state.repository.closeWithin(timeout)
 	}
 }
 
-// IsClosed reports whether Close has been called on this Config.
-func (c *Config) IsClosed() bool {
-	return c.closed.Load()
-}
-
+// PassiveRest polls when a feature is read and the last poll is older than interval. An interval of 0 polls once
+// (when the provider is registered) and never again; otherwise it must be at least MinPollingInterval (5s), or
+// validation fails.
 func (c *Config) PassiveRest(interval time.Duration) *Config {
 	c.edgeMu.Lock()
 	defer c.edgeMu.Unlock()
 	c.closeEdge()
+	c.modeInCode = true
 	c.requestedEdgeType.Store(models.EdgePassiveRest)
 	c.timeout = interval
 	return c
 }
 
+// ActiveRest polls on a timer: each poll the full interval after the previous one finished. An interval of 0 polls
+// once (when the provider is registered) and never again; otherwise it must be at least MinPollingInterval (5s), or
+// validation fails.
 func (c *Config) ActiveRest(timeout time.Duration) *Config {
 	c.edgeMu.Lock()
 	defer c.edgeMu.Unlock()
 	c.closeEdge()
+	c.modeInCode = true
 	c.requestedEdgeType.Store(models.EdgeActiveRest)
 	c.timeout = timeout
 	return c
@@ -269,6 +350,7 @@ func (c *Config) Streaming() *Config {
 	c.edgeMu.Lock()
 	defer c.edgeMu.Unlock()
 	c.closeEdge()
+	c.modeInCode = true
 	c.requestedEdgeType.Store(models.EdgeStreaming)
 	c.timeout = time.Millisecond * 0
 	return c
@@ -279,45 +361,39 @@ func (c *Config) EdgeType() models.EdgeType {
 	return edgeType
 }
 
-// IsReady - Is the repository ready, does it have its initial state?
-// delegates to the internal repository. Returns false if the config has been closed.
-func (c *Config) IsReady() bool {
-	repository, _ := c.repo()
-	if repository == nil {
-		return false
+// connect makes and connects the edge client, or sends the header to an existing one. It returns ErrEdgeStopped
+// if the client has stopped for good, and ErrConfigClosed if the config is shut down meanwhile:
+// stopError is the error for an edge client that has stopped for good, or nil if the stop leaves the provider
+// usable: the server told it to stop (236, edge.stale) after it had the features, so it is stale, not failed.
+func (c *Config) stopError(client interfaces.EdgeClient) error {
+	reason := client.StopReason()
+	if goerrors.Is(reason, errors.ErrServerRequestedStop) {
+		if repository := c.repo(); repository != nil && repository.IsReady() {
+			return nil
+		}
 	}
-	return repository.IsReady()
+	return errors.NewErrEdgeStopped(reason)
 }
 
-// ReadinessListener - Configure the SDK with a function to call when we're ready (up and running with some data)
-// delegates to the internal repository. No-op if the config has been closed.
-func (c *Config) ReadinessListener(context context.Context, callbackFunc func(context context.Context)) {
-	repository, _ := c.repo()
-	if repository == nil {
-		return
-	}
-	repository.ReadinessListener(context, callbackFunc)
-}
-
-func (c *Config) connect(header *string) (interfaces.FeatureHubConfig, error) {
+func (c *Config) connect(header *string) error {
 	client, err := c.edgeClientFor(header)
 	if client == nil || err != nil {
-		return c, err
+		return err
 	}
 
-	// Connect runs without edgeMu, as it can wait for data. The fatal error handler always runs on its own
-	// goroutine, so it never runs inside connect, but it (or another goroutine) may Close the config meanwhile:
+	// Connect runs without edgeMu, as it can wait for data. Another goroutine (e.g. OpenFeature replacing the
+	// provider) may shut the config down meanwhile:
 	client.Connect()
 
 	if c.closed.Load() {
-		return nil, errors.NewErrConfigClosed()
+		return errors.NewErrConfigClosed()
 	}
 	// the client may have stopped while connecting (e.g. a rejected first poll, or edge.stale)
 	if client.Stopped() {
-		return c, errors.NewErrEdgeStopped(client.StopReason())
+		return c.stopError(client)
 	}
 
-	return c, nil
+	return nil
 }
 
 // edgeClientFor returns a new edge client that needs connecting, or nil if there is already a client (which is
@@ -332,10 +408,10 @@ func (c *Config) edgeClientFor(header *string) (interfaces.EdgeClient, error) {
 	}
 
 	// An existing edge client is already connected, so it is not connected again. One that has stopped for good
-	// (e.g. edge.stale) stays stopped and is reported as an error:
+	// stays stopped: an error, unless the server told it to stop after it had the features (stale):
 	if c.client != nil {
 		if c.client.Stopped() {
-			return nil, errors.NewErrEdgeStopped(c.client.StopReason())
+			return nil, c.stopError(c.client)
 		}
 		if header != nil {
 			c.client.ContextChange(*header)
@@ -344,16 +420,17 @@ func (c *Config) edgeClientFor(header *string) (interfaces.EdgeClient, error) {
 	}
 
 	// closed was checked under edgeMu, which Close needs, so the repository is never nil here
-	repository, _ := c.repo()
+	repository := c.repo()
 	client, err := c.EdgeProvider(c, repository)
 	if err != nil {
 		return nil, err
 	}
 	c.client = client
 
-	// the client may be stopped before it connects (e.g. the server rejected the SDK key on the first request)
+	// the client may be stopped before it connects (e.g. the server rejected the SDK key on the first request, or
+	// answered with a 236 and the features)
 	if client.Stopped() {
-		return nil, errors.NewErrEdgeStopped(client.StopReason())
+		return nil, c.stopError(client)
 	}
 
 	if header != nil {
@@ -362,57 +439,21 @@ func (c *Config) edgeClientFor(header *string) (interfaces.EdgeClient, error) {
 	return client, nil
 }
 
-// Connect prepares a repository and connects to the configured FH server:
-func (c *Config) Connect() (interfaces.FeatureHubConfig, error) {
-	if c.closed.Load() {
-		return nil, errors.NewErrConfigClosed()
-	}
-	return c.connect(nil)
-}
-
-// NewContext returns a ClientWithContext, with default context values.
-// Returns nil if the config has been closed.
-func (c *Config) NewContext() interfaces.Context {
-	repository, _ := c.repo()
-	if repository == nil {
-		return nil
-	}
-	return &ClientWithContext{
-		Context: &models.Context{
-			Custom: make(map[string]interface{}),
-		},
-		repository:        repository,
-		featureRepository: repository,
-	}
-}
-
-func (c *Config) RegisterUsagePlugin(plugin usage.Plugin) interfaces.FeatureHubConfig {
-	_, adapter := c.repo()
-	// a closed adapter (Close ran meanwhile) closes the plugin rather than keeping it
-	if adapter == nil || !adapter.RegisterPlugin(plugin) {
-		return nil
-	}
-
-	return c
-}
-
-// StartRequest is called once at the start of each request (by ContextMiddleware or NewRequestContext). Usage
-// plugins that keep state for each request (usage.RequestScopedPlugin) add it to the context, which is returned.
-// A closed config returns the context unchanged.
-func (c *Config) StartRequest(ctx context.Context) context.Context {
-	_, adapter := c.repo()
-	if adapter == nil {
-		return ctx
-	}
-	return adapter.StartRequest(ctx)
-}
-
 // Validate can be called to check various config options:
 func (c *Config) Validate() error {
 
 	// LogLevel shouldn't be empty:
 	if c.LogLevel == 0 {
 		c.LogLevel = logrus.InfoLevel
+	}
+
+	// the mode and interval from the environment, if the mode isn't set in code
+	if !c.modeInCode && c.environmentError != nil {
+		return c.environmentError
+	}
+
+	if c.Snapshot != nil {
+		return c.validateSnapshot()
 	}
 
 	// SDKKey shouldn't be empty:
@@ -430,56 +471,99 @@ func (c *Config) Validate() error {
 		return errors.NewErrBadConfig("ServerAddress is required")
 	}
 
+	if c.EdgeType() != models.EdgeStreaming {
+		return validatePollingInterval(c.Timeout())
+	}
+
+	// the streaming client sends no context, so a server-evaluated key would get features evaluated for no one
+	// (the protocol's featurehub_edge.streaming.server_evaluated): it must poll
+	if !c.ClientEvaluated() {
+		return errors.NewErrBadConfig(fmt.Sprintf("a server-evaluated SDK key (one without a \"*\") can't be streamed: call ActiveRest(interval) or PassiveRest(interval), or set %s or %s", EnvConnectType, EnvConnectInterval))
+	}
+
 	return nil
 }
 
-// WithContext creates a new context with the passed models.Context.
-// Returns nil if the config has been closed.
-func (c *Config) WithContext(context *models.Context) interfaces.Context {
-	repository, _ := c.repo()
-	if repository == nil {
-		return nil
+// MinPollingInterval is the shortest polling interval allowed (ActiveRest, PassiveRest, and a snapshot's), other
+// than 0, which polls once. A shorter one fails validation (unless FEATUREHUB_TEST_POLLING=true, for test processes
+// only), and a FeatureHub pollInterval shorter than it is ignored.
+const MinPollingInterval = 5 * time.Second
+
+// validatePollingInterval checks a polling interval: 0 (poll once, deliberately) or at least MinPollingInterval.
+func validatePollingInterval(interval time.Duration) error {
+	switch {
+	case interval < 0:
+		return errors.NewErrBadConfig("the polling interval can't be negative (0 polls once)")
+	case interval > 0 && interval < limits.PollingInterval && !limits.TestPolling:
+		return errors.NewErrBadConfig(fmt.Sprintf("the polling interval %s is too short: it must be at least %s (or 0, to poll once)", interval, limits.PollingInterval))
 	}
-	return &ClientWithContext{
-		Context:           context,
-		repository:        repository,
-		featureRepository: repository,
-	}
+	return nil
 }
 
-// WithFatalErrorHandler configures a handler called when an edge client stops for good because of an error
-// (a rejected SDK key or server address, or an error or failure event from the server). The client stops, but
-// the SDK never stops the process: without a handler the error is only logged. The handler runs on its own
-// goroutine, so it may call back into the config (e.g. Close). If the error happens during Connect or Build (e.g.
-// the first request is rejected), they also return it as ErrEdgeStopped. It can be set at any time:
-func (c *Config) WithFatalErrorHandler(fatalErrorFunc interfaces.ErrorFunc) interfaces.FeatureHubConfig {
-	c.fatalErrorHandler.Store(&fatalErrorFunc)
-	return c
-}
-
-// ReportFatalError is used by edge clients when they stop because of an error. It passes the error to the
-// handler set with WithFatalErrorHandler, on its own goroutine, or logs it if none is set. It never stops the
-// process:
-func (c *Config) ReportFatalError(err error, message string, details map[string]interface{}) {
-	if handler := c.FatalErrorHandler(); handler != nil {
-		// never on the caller's goroutine, which may be inside Connect holding the config's lock
-		go handler(err, message, details)
-		return
-	}
+// ReportStopped is used by edge clients when they stop for good, other than by being closed: the server rejected
+// the SDK key or server address, sent an error or failure event, or told the client to stop (a 236 status, or
+// edge.stale). It logs it and emits an event:
+//   - PROVIDER_STALE if the provider already has features (the first connection succeeded): it keeps serving the
+//     features it has, but they will not be updated again
+//   - otherwise, for an error, PROVIDER_ERROR with the PROVIDER_FATAL code (Init then fails with a PROVIDER_FATAL
+//     error too); a stop the server asked for (236, edge.stale) is only logged, as Init fails without features
+//
+// The event's metadata has the details and the error. It never blocks the caller (so it may be called under edgeMu)
+// and never stops the process.
+func (c *Config) ReportStopped(reason error, message string, details map[string]interface{}) {
 	logger := c.Logger
 	if logger == nil {
 		logger = logrus.StandardLogger()
 	}
-	logger.WithError(err).WithFields(details).Error(message)
-}
 
-// FatalErrorHandler returns the handler set with WithFatalErrorHandler, or nil if none is set:
-func (c *Config) FatalErrorHandler() interfaces.ErrorFunc {
-	handler := c.fatalErrorHandler.Load()
-	if handler == nil {
-		return nil
+	metadata := make(map[string]any, len(details)+1)
+	for k, v := range details {
+		metadata[k] = v
 	}
-	return *handler
+	if reason != nil {
+		metadata["error"] = reason.Error()
+	}
+
+	repository := c.repo()
+	// the connection event follows the provider's own event (repository.connection_events.order)
+	if repository != nil {
+		event := models.ConnectionFailed
+		if goerrors.Is(reason, errors.ErrServerRequestedStop) {
+			event = models.EnvironmentStale
+		}
+		defer repository.markConnectionEvent(event)
+	}
+
+	if repository != nil && repository.IsReady() {
+		// logged once, as a warning: for a server stop (236, edge.stale) Edge is working as intended (the protocol's
+		// repository.environment_stale)
+		logMessage := message
+		if goerrors.Is(reason, errors.ErrServerRequestedStop) {
+			logMessage += " - the environment is stale"
+		}
+		logger.WithError(reason).WithFields(details).Warn(logMessage + " - the features already received will continue to be served, but will not be updated again")
+		c.emitStale(openfeature.Event{
+			EventType:            openfeature.ProviderStale,
+			ProviderEventDetails: openfeature.ProviderEventDetails{Message: message, EventMetadata: metadata},
+		})
+		return
+	}
+
+	if goerrors.Is(reason, errors.ErrServerRequestedStop) {
+		// not an error: Init fails, as there are no features
+		logger.WithError(reason).WithFields(details).Warn(message + " - no features were received")
+		return
+	}
+	logger.WithError(reason).WithFields(details).Error(message)
+	c.failed.Store(true)
+	c.emit(openfeature.Event{
+		EventType: openfeature.ProviderError,
+		ProviderEventDetails: openfeature.ProviderEventDetails{
+			Message:       message,
+			ErrorCode:     openfeature.ProviderFatalCode,
+			EventMetadata: metadata,
+		},
+	})
 }
 
 // WithLogLevel adds a logLevel to the config:
@@ -491,8 +575,10 @@ func (c *Config) WithLogLevel(logLevel logrus.Level) interfaces.FeatureHubConfig
 // WithSSEReadTimeout sets how long a streaming (SSE) connection may go without receiving any data before
 // the client drops it and reconnects (sending the Last-Event-ID). The server keeps an idle connection open
 // and sends "bye" before closing it, so this should be longer than the server's connection time.
-// It can also be set with the FEATUREHUB_SSE_READ_TIMEOUT environment variable (e.g. "5m").
-// A value of zero (or less) means DefaultSSEReadTimeout is used; the timeout cannot be turned off.
+// It can also be set with the FEATUREHUB_SSE_READ_TIMEOUT environment variable (e.g. "10m"). It should be more
+// than 5 minutes (QuietConnectionLimit), as FeatureHub Edge may send nothing for that long; a shorter one is logged
+// as a warning when the stream starts. A value of zero (or less) means DefaultSSEReadTimeout (6 minutes) is used;
+// the timeout cannot be turned off.
 // It must be set before Connect: a connected streaming client keeps the value it started with.
 func (c *Config) WithSSEReadTimeout(value time.Duration) interfaces.FeatureHubConfig {
 	c.sseReadTimeout = value
@@ -507,14 +593,31 @@ func (c *Config) SSEReadTimeout() time.Duration {
 	return c.sseReadTimeout
 }
 
-// WithCloseTimeout sets the longest Close waits for usage plugin sends already in progress, or for another Close,
-// to finish before carrying on (DefaultCloseTimeout, 5s, by default). Zero or less means the default.
+// WithSSEConnectTimeout sets how long opening a streaming (SSE) connection may take, until the server's response
+// headers arrive, before the attempt fails and is retried (DefaultSSEConnectTimeout, 30s, by default). It can also
+// be set with the FEATUREHUB_SSE_CONNECT_TIMEOUT environment variable. Zero or less means the default. It must be
+// set before Connect.
+func (c *Config) WithSSEConnectTimeout(value time.Duration) interfaces.FeatureHubConfig {
+	c.sseConnectTimeout = value
+	return c
+}
+
+// SSEConnectTimeout returns the streaming connect timeout, or DefaultSSEConnectTimeout if it is zero or less:
+func (c *Config) SSEConnectTimeout() time.Duration {
+	if c.sseConnectTimeout <= 0 {
+		return DefaultSSEConnectTimeout
+	}
+	return c.sseConnectTimeout
+}
+
+// WithCloseTimeout sets the longest Shutdown waits for interceptors being closed, or for another Shutdown, to
+// finish before carrying on (DefaultCloseTimeout, 5s, by default). Zero or less means the default.
 func (c *Config) WithCloseTimeout(value time.Duration) interfaces.FeatureHubConfig {
 	c.closeTimeout = value
 	return c
 }
 
-// CloseTimeout returns the longest Close waits for work in progress, or DefaultCloseTimeout if zero or less:
+// CloseTimeout returns the longest Shutdown waits for work in progress, or DefaultCloseTimeout if zero or less:
 func (c *Config) CloseTimeout() time.Duration {
 	if c.closeTimeout <= 0 {
 		return DefaultCloseTimeout
@@ -522,34 +625,69 @@ func (c *Config) CloseTimeout() time.Duration {
 	return c.closeTimeout
 }
 
-// WithSSEMaxRetryDelay sets the longest a streaming (SSE) connection waits before reconnecting. The delay
-// starts at the server's retry interval (3 seconds by default) and doubles on each consecutive failed reconnect
-// until it reaches this. Each delay is also reduced by a random amount of up to half, so that clients do not
-// all reconnect at once after an outage.
-// It can also be set with the FEATUREHUB_SSE_MAX_RETRY_DELAY environment variable (e.g. "2m").
-// A value of zero (or less) means DefaultSSEMaxRetryDelay is used.
-// It must be set before Connect: a connected streaming client keeps the value it started with.
+// WithSSEMaxRetryDelay sets the longest a streaming (SSE) connection waits before reconnecting: the reconnect
+// policy's MaxDelay (see WithReconnectPolicy). It can also be set with the FEATUREHUB_SSE_MAX_RETRY_DELAY
+// environment variable (e.g. "2m"); FEATUREHUB_SSE_INITIAL_RETRY_DELAY and FEATUREHUB_SSE_BACKOFF_MULTIPLIER set the
+// policy's NetworkErrorDelay and Multiplier. A value of zero (or less) means DefaultSSEMaxRetryDelay (5 minutes) is used.
+// It must be set before Connect: a connected streaming client keeps the policy it started with.
 func (c *Config) WithSSEMaxRetryDelay(value time.Duration) interfaces.FeatureHubConfig {
-	c.sseMaxRetryDelay = value
+	c.reconnectPolicy.MaxDelay = value
 	return c
 }
 
 // SSEMaxRetryDelay returns the longest streaming reconnect delay, or DefaultSSEMaxRetryDelay if it is zero or less:
 func (c *Config) SSEMaxRetryDelay() time.Duration {
-	if c.sseMaxRetryDelay <= 0 {
-		return DefaultSSEMaxRetryDelay
-	}
-	return c.sseMaxRetryDelay
+	return c.ReconnectPolicy().MaxDelay
 }
 
-// WithWaitForData adds a WaitForData config:
+// WithReconnectPolicy sets how a streaming (SSE) connection reconnects after it fails or ends: the delays, how
+// they grow, the most attempts, and which statuses are retried (see ReconnectPolicy; start from
+// DefaultReconnectPolicy). Unset (zero) delays and multiplier are the defaults. It must be set before Connect: a
+// connected streaming client keeps the policy it started with.
+func (c *Config) WithReconnectPolicy(policy ReconnectPolicy) interfaces.FeatureHubConfig {
+	c.reconnectPolicy = policy
+	return c
+}
+
+// ReconnectPolicy returns the streaming reconnect policy, with the defaults for anything unset. A config made
+// without NewConfig has DefaultReconnectPolicy, without jitter.
+func (c *Config) ReconnectPolicy() ReconnectPolicy {
+	return c.reconnectPolicy.normalised()
+}
+
+// WithHeader adds a header sent to FeatureHub with every request: each poll, and each streaming connection and
+// reconnection (for example for an API gateway or a proxy in front of FeatureHub, extra authentication, or
+// tracing). The SDK's own protocol headers, x-featurehub, If-None-Match and Last-Event-ID (in any case), are never
+// sent from here, whether or not the SDK sends its own. Set it before the provider is registered. (A snapshot provider's headers are SnapshotOptions.Headers.)
+func (c *Config) WithHeader(name, value string) interfaces.FeatureHubConfig {
+	headers := make(map[string]string, len(c.headers)+1)
+	for n, v := range c.headers {
+		headers[n] = v
+	}
+	headers[name] = value
+	c.headers = headers
+	return c
+}
+
+// Headers returns a copy of the extra headers sent to FeatureHub with every request (see WithHeader):
+func (c *Config) Headers() map[string]string {
+	headers := make(map[string]string, len(c.headers))
+	for n, v := range c.headers {
+		headers[n] = v
+	}
+	return headers
+}
+
+// WithWaitForData sets the longest Init waits for the first features. If they have not arrived by then, Init
+// fails (the provider is in OpenFeature's ERROR state) and the provider emits PROVIDER_READY when they do. Without
+// it, Init waits until its context is done.
 func (c *Config) WithWaitForData(value time.Duration) interfaces.FeatureHubConfig {
 	c.WaitForData = &value
 	return c
 }
 
 func (c *Config) AddValueInterceptor(valueInterceptor interfaces.FeatureValueInterceptor) {
-	repository, _ := c.repo()
+	repository := c.repo()
 	if repository == nil {
 		return
 	}
@@ -574,12 +712,117 @@ func (c *Config) EnvironmentID() string {
 // strategies locally. Server-evaluated keys do not contain "*" and rely on
 // the server to evaluate strategies per-request.
 func (c *Config) ClientEvaluated() bool {
+	if c.Snapshot != nil {
+		return !c.Snapshot.SendContext
+	}
 	return strings.Contains(c.SDKKey, "*")
 }
 
-// FeaturesURL give us the full URL for receiving features (SSE endpoint):
+// validateSnapshot checks a snapshot provider's options:
+func (c *Config) validateSnapshot() error {
+	switch {
+	case c.Snapshot.URL == "":
+		return errors.NewErrBadConfig("the snapshot URL is required")
+	case c.ServerAddress != "" || c.SDKKey != "":
+		return errors.NewErrBadConfig("a snapshot URL can't be used with a server address or SDK key")
+	case c.EdgeType() == models.EdgeStreaming:
+		return errors.NewErrBadConfig(fmt.Sprintf("a snapshot can't be streamed: call ActiveRest(interval) or PassiveRest(interval), or set %s (and %s=passive for passive polling)", EnvConnectInterval, EnvConnectType))
+	}
+	return validatePollingInterval(c.Timeout())
+}
+
+// ContextAttributes is the active evaluation context, as attributes (name to the strings sent for it), for a source
+// that is sent the context (a server-evaluated key, or a snapshot with SendContext); nil otherwise. It is the
+// context given to Init until a resolution for another context changes it (see the provider's resolutions).
+func (c *Config) ContextAttributes() map[string][]string {
+	if attributes := c.contextAttributes.Load(); attributes != nil {
+		return *attributes
+	}
+	return nil
+}
+
+// FeatureSnapshot is a snapshot of the features the provider holds, with its sha and ETag, for a
+// snapshot server to pass on to its own clients (see the snapshot package; the protocol's server.snapshot_api; Go
+// is a single-package SDK, so this is on the provider: placement.packaging.single). context is an OpenFeature
+// evaluation context in map form; nil and empty are the same, no context.
+//   - With a context, each feature's strategies are applied to it, as FeatureHub does for a
+//     server-evaluated key: the features have their value for the context, no strategies, and v the id of the
+//     strategy that matched. includeStrategies makes no difference.
+//   - With no context and includeStrategies false, the features are evaluated in the same way for an empty
+//     context.
+//   - With no context and includeStrategies true, the features are as FeatureHub delivered them, rollout
+//     strategies included, for clients that evaluate them themselves. This exposes every strategy and its values,
+//     so only serve it to trusted clients.
+//
+// The sha is models.SnapshotSHA (the features, the form and the context's header) and the ETag that sha in quotes
+// (models.ETag). The ETag has no clock part (the protocol's encoding.etag.not_time_aware): a DATE or DATETIME
+// attribute the context doesn't supply is compared with the current time, so an evaluated value can change as
+// time passes with no change to the ETag, and a client holding it keeps the old value until the features next
+// change. A client that evaluates the features itself (such as a snapshot provider without SendContext) sends no
+// context, so it needs includeStrategies: evaluated for an empty context, it would get every feature's default
+// value, whatever its own context. Value interceptors are not applied. It returns errors.ErrNoFeatures before the
+// provider has features (or once it is shut down), and an *errors.ErrInvalidContext for a context FeatureHub can't
+// represent.
+func (c *Config) FeatureSnapshot(context map[string]any, includeStrategies bool) (*models.FeatureSnapshot, error) {
+	return c.snapshotOf(context, includeStrategies, true)
+}
+
+// SnapshotETag is the ETag FeatureSnapshot would give for the same arguments, without evaluating the features:
+// for a snapshot server's If-None-Match check.
+func (c *Config) SnapshotETag(context map[string]any, includeStrategies bool) (string, error) {
+	snapshot, err := c.snapshotOf(context, includeStrategies, false)
+	if err != nil {
+		return "", err
+	}
+	return snapshot.ETag, nil
+}
+
+// snapshotOf makes the snapshot (its features only if withFeatures) from one consistent view of the features:
+func (c *Config) snapshotOf(context map[string]any, includeStrategies bool, withFeatures bool) (*models.FeatureSnapshot, error) {
+	repository := c.repo()
+	if repository == nil || !repository.IsReady() {
+		return nil, errors.ErrNoFeatures
+	}
+	set := repository.features.Load()
+	evaluated := len(context) != 0 || !includeStrategies
+	var fhContext *models.Context
+	header := ""
+	if evaluated {
+		var err error
+		if fhContext, err = mapEvaluationContext("", context); err != nil {
+			return nil, err
+		}
+		header = models.HeaderFromAttributes(fhContext.WireAttributes())
+	}
+	list := make([]*models.FeatureState, 0, len(set.features))
+	for _, feature := range set.features {
+		list = append(list, feature)
+	}
+	sha := models.SnapshotSHA(list, evaluated, header)
+	snapshot := &models.FeatureSnapshot{SHA: sha, ETag: models.ETag(sha)}
+	if withFeatures {
+		snapshot.Features = featureSnapshot(set, fhContext)
+	}
+	return snapshot, nil
+}
+
+// FeaturesSHA is the SHA of the features the provider holds (their ids and versions: the protocol's encoding.sha),
+// or errors.ErrNoFeatures before it has any (or once it is shut down). It is not a snapshot's sha or ETag (see
+// FeatureSnapshot and SnapshotETag), which also cover the snapshot's form and context.
+func (c *Config) FeaturesSHA() (string, error) {
+	repository := c.repo()
+	if repository == nil || !repository.IsReady() {
+		return "", errors.ErrNoFeatures
+	}
+	return repository.sha(), nil
+}
+
+// FeaturesURL is the streaming (SSE) URL: <host>/features/<key>?contextSha=0&sdk_version=2, after any query
+// parameters the server address carries (the protocol's featurehub_edge.query_parameters). contextSha is always 0,
+// as the streaming client sends no context.
 func (c *Config) FeaturesURL() string {
-	return fmt.Sprintf("%s/features/%s", c.ServerAddress, c.SDKKey)
+	params := models.EdgeParameters("0")
+	return models.NewEdgeHost(c.ServerAddress).URL("/features/"+c.SDKKey, params...)
 }
 
 // WithSDKKey adds an additional SDK key to the config. Additional keys are appended
@@ -589,14 +832,17 @@ func (c *Config) WithSDKKey(key string) interfaces.FeatureHubConfig {
 	return c
 }
 
-// PollingFeaturesURL returns the URL for the REST polling endpoint.
-// All SDK keys (primary and additional) are included as separate apiKey= parameters.
+// PollingFeaturesURL is the polling URL up to its API keys: <host>/features?apiKey=<key>[&apiKey=<key>...], after
+// any query parameters the server address carries, with every SDK key (the primary, then the additional ones) as
+// a separate apiKey parameter. The polling client adds contextSha and sdk_version to it, in that order (the
+// protocol's featurehub_edge.query_parameters).
 func (c *Config) PollingFeaturesURL() string {
-	url := fmt.Sprintf("%s/features?apiKey=%s", c.ServerAddress, c.SDKKey)
-	for _, key := range c.additionalSDKKeys {
-		url += "&apiKey=" + key
+	host := models.NewEdgeHost(c.ServerAddress)
+	// encoded as the JavaScript and Dart SDKs do, so they all send the same URL (default%2Fenv%2Fkey*abc)
+	for _, key := range append([]string{c.SDKKey}, c.additionalSDKKeys...) {
+		host.Query = append(host.Query, "apiKey="+models.EncodeURIComponent(key))
 	}
-	return url
+	return host.URL("/features")
 }
 
 // Timeout returns the polling interval configured via ActiveRest or PassiveRest:

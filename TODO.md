@@ -17,10 +17,9 @@ Todo
 - [X] Strategies should support arrays in the Context like the other SDKs
 - [X] Feature updates should deal with key changes, ID is the unique identifier internally
 - [X] Context changes are not tracked therefore server side evaluation is not properly supported
-- [X] Usage
-- [X] Usage should include the environment id
-- [X] Usage otel
-- [ ] Usage segment
+- [ ] Usage (removed from v2 for now, to be added back separately)
+- [ ] Catch and release (not supported in the Go SDK)
+- [X] OpenFeature provider (replaces the SDK's own read API, notifiers and readiness listeners)
 - [X] Check the percentage calc is the same in golang as everywhere else
 - [X] Client-side rollout strategies (https://github.com/featurehub-io/featurehub/tree/master/backend/sse-strategy-matchers/src)
 	- [x] Percentages [==, !=]

@@ -5,41 +5,12 @@ import (
 	"time"
 
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/usage"
+	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/sirupsen/logrus"
 )
 
-// RepositoryContext - this is the main interface used for requesting features, and it
-// is implemented by the main repository as well as the contexts. A context allows strategies to be
-// applied, whereas requesting features directly from the repository does not allow this.
-type RepositoryContext interface {
-	AddNotifierBoolean(context context.Context, featureKey string, callbackFunc models.CallbackFuncBoolean) (notifierUUID string, err error) // Configure a notifier for a BOOLEAN value:
-	AddNotifierJSON(context context.Context, featureKey string, callbackFunc models.CallbackFuncJSON) (notifierUUID string, err error)       // Configure a notifier for a JSON value:
-	AddNotifierNumber(context context.Context, featureKey string, callbackFunc models.CallbackFuncNumber) (notifierUUID string, err error)   // Configure a notifier for a NUMBER value:
-	AddNotifierString(context context.Context, featureKey string, callbackFunc models.CallbackFuncString) (notifierUUID string, err error)   // Configure a notifier for a STRING value:
-	AddNotifierFeature(context context.Context, featureKey string, callbackFunc models.CallbackFuncFeature) (notifierUUID string, err error) // Configure a notifier for a FeatureState:
-	DeleteNotifier(featureKey, notifierUUID string) error                                                                                    // Remove a previously configured notifier (by key and UUID, because we support more than one notifier per key)
-	GetBoolean(context context.Context, featureKey string) (bool, error)                                                                     // Retrieve a value (by key) for a BOOLEAN feature
-	GetNumber(context context.Context, featureKey string) (*float64, error)                                                                  // Retrieve a value (by key) for a NUMBER feature
-	GetRawJSON(context context.Context, featureKey string) (*string, error)                                                                  // Retrieve a value (by key) for a JSON feature
-	GetString(context context.Context, featureKey string) (*string, error)                                                                   // Retrieve a value (by key) for a STRING feature
-	// Number "safe" always returns 0 if it cannot find the value, or it is nil
-	Number(context context.Context, featureKey string, defaultValue float64) float64
-	// JSON "safe" always returns "{}" if it cannot find the value, or it is nil
-	JSON(context context.Context, featureKey string, defaultValue string) string
-	// String "safe" always returns "" if it cannot find the value, or it is nil
-	String(context context.Context, featureKey string, defaultValue string) string
-	Boolean(context context.Context, featureKey string, defaultValue bool) bool
-
-	Properties(context context.Context, featureKey string) map[string]string
-
-	// AllKeys returns all of the keys in the repository at this moment
-	AllKeys() []string
-}
-
-// FeatureRepository - contexts don't need to implement these and sources of features don't need them either.
-// We generally don't want folks getting a hold of raw features as we can't treat the getting of their values
-// properly, so we have to do it wrapped. But we do need to be able to get the raw feature the originating repository.
+// FeatureRepository is the read side of the feature cache, as given to value interceptors (which may read other
+// features). Features are read through OpenFeature, which evaluates rollout strategies; these methods do not.
 type FeatureRepository interface {
 	GetFeature(context context.Context, featureKey string) (feature *models.FeatureState, matched bool, value interface{}, err error)
 	// GetInternalString - nil is a valid value for string data types
@@ -48,72 +19,17 @@ type FeatureRepository interface {
 	GetInternalNumber(context context.Context, key string) (feature *models.FeatureState, matched bool, value *float64, err error)
 	// GetInternalBoolean - will always be true or false
 	GetInternalBoolean(context context.Context, key string) (feature *models.FeatureState, matched bool, value bool, err error)
-	GetFeatures() []*models.FeatureIdentity
-	// UsageProvider simply gives us the ability to create Usage structures, and allows the user to overwrite it with their own
-	UsageProvider() usage.ProviderFactory
-	// This is called when a usage event is actually sent
-	EmitUsageEvent(context context.Context, event usage.UsageEvent)
 }
 
-type Context interface {
-	RepositoryContext
-	// Attributes - allows you to get the existing attributes for evaluation
-	Attributes() *models.Context
-	// WithContext - replaces the existing context with this new one
-	WithContext(ctx *models.Context) Context
-	RecordUsageEvent(context context.Context, event usage.UsageEvent)
-	GetContextUsage(context context.Context) usage.UsageEvent
-	RecordNamedUsage(context context.Context, name string, additionalParams usage.ContextRecord)
-	AsConvertibleString(context context.Context, key string) (string, error)
-}
-
-// FeatureHubContext mirrors Context but omits the context.Context parameter from every method,
-// providing a simpler API for callers that do not need context propagation.
-type FeatureHubContext interface {
-	AddNotifierBoolean(featureKey string, callbackFunc models.CallbackFuncBoolean) (notifierUUID string, err error)
-	AddNotifierJSON(featureKey string, callbackFunc models.CallbackFuncJSON) (notifierUUID string, err error)
-	AddNotifierNumber(featureKey string, callbackFunc models.CallbackFuncNumber) (notifierUUID string, err error)
-	AddNotifierString(featureKey string, callbackFunc models.CallbackFuncString) (notifierUUID string, err error)
-	AddNotifierFeature(featureKey string, callbackFunc models.CallbackFuncFeature) (notifierUUID string, err error)
-	DeleteNotifier(featureKey, notifierUUID string) error
-	GetBoolean(featureKey string) (bool, error)
-	GetNumber(featureKey string) (*float64, error)
-	GetRawJSON(featureKey string) (*string, error)
-	GetString(featureKey string) (*string, error)
-	Number(featureKey string, defaultValue float64) float64
-	JSON(featureKey string, defaultValue string) string
-	String(featureKey string, defaultValue string) string
-	Boolean(featureKey string, defaultValue bool) bool
-	Properties(featureKey string) map[string]string
-	AllKeys() []string
-	Attributes() *models.Context
-	WithContext(ctx *models.Context) FeatureHubContext
-	RecordUsageEvent(event usage.UsageEvent)
-	GetContextUsage() usage.UsageEvent
-	RecordNamedUsage(name string, additionalParams usage.ContextRecord)
-	AsConvertibleString(key string) (string, error)
-}
-
-// FeatureHubConfig is the interface for the core SDK configuration and lifecycle. It covers
-// connection management, feature context creation, and configuration options, allowing
-// *core.Config to be substituted with a test double or alternative implementation.
+// FeatureHubConfig is a FeatureHub OpenFeature provider and its configuration. Register it with OpenFeature
+// (openfeature.SetProviderAndWait), which connects it to FeatureHub (Init) and closes it (Shutdown), and read
+// features through an OpenFeature client. The provider emits OpenFeature events: PROVIDER_READY once it has
+// features, PROVIDER_CONFIGURATION_CHANGED (with the changed keys) as they change, and PROVIDER_ERROR (code
+// PROVIDER_FATAL) if FeatureHub stops it for good.
 type FeatureHubConfig interface {
-	// Connection lifecycle
-	Connect() (FeatureHubConfig, error)
-	Build(ctx *models.Context) (FeatureHubConfig, error)
-	Close()
-
-	// Feature context creation
-	NewContext() Context
-	WithContext(ctx *models.Context) Context
-	// StartRequest lets request-scoped usage plugins add their state to a request's context (see
-	// usage.RequestScopedPlugin). It is called by core.ContextMiddleware and core.NewRequestContext.
-	StartRequest(ctx context.Context) context.Context
-
-	// Readiness
-	IsReady() bool
-	ReadinessListener(context context.Context, callbackFunc func(context context.Context))
-	IsClosed() bool
+	openfeature.FeatureProvider
+	openfeature.ContextAwareStateHandler
+	openfeature.EventHandler
 
 	// Validation and metadata
 	Validate() error
@@ -123,29 +39,54 @@ type FeatureHubConfig interface {
 	PollingFeaturesURL() string
 	Timeout() time.Duration
 	SSEReadTimeout() time.Duration
+	SSEConnectTimeout() time.Duration
 	SSEMaxRetryDelay() time.Duration
+	Headers() map[string]string
 	CloseTimeout() time.Duration
 	EdgeType() models.EdgeType
+	// ConnectionFailed and EnvironmentStale report how the source stopped for good, if it has, and
+	// AddConnectionEventListener is told when it does (see models.ConnectionEvent).
+	ConnectionFailed() bool
+	EnvironmentStale() bool
+	AddConnectionEventListener(listener models.ConnectionEventListener) func()
 
-	// Configuration (fluent)
+	// Configuration (fluent), set before the provider is registered
 	WithSDKKey(key string) FeatureHubConfig
 	WithLogLevel(logLevel logrus.Level) FeatureHubConfig
 	WithWaitForData(value time.Duration) FeatureHubConfig
 	WithSSEReadTimeout(value time.Duration) FeatureHubConfig
+	WithSSEConnectTimeout(value time.Duration) FeatureHubConfig
 	WithSSEMaxRetryDelay(value time.Duration) FeatureHubConfig
+	WithHeader(name, value string) FeatureHubConfig
 	WithCloseTimeout(value time.Duration) FeatureHubConfig
-	WithFatalErrorHandler(fatalErrorFunc ErrorFunc) FeatureHubConfig
-	RegisterUsagePlugin(plugin usage.Plugin) FeatureHubConfig
 	AddValueInterceptor(valueInterceptor FeatureValueInterceptor)
 }
 
+// ContextRepository is an InternalRepository that records the context a full set of features was fetched for (its
+// x-featurehub header, "" for none). An edge client that sends the context (a server-evaluated key, or a snapshot
+// with SendContext) gives its features to ProcessFeaturesForContext, if the repository has it, so that the provider
+// answers a resolution only from the features of its own context (the protocol's
+// providers.context_change.single_context). ProcessFeaturesFor does this.
+type ContextRepository interface {
+	ProcessFeaturesForContext(header string, features []*models.FeatureState)
+}
+
+// ProcessFeaturesFor gives a full set of features fetched for a context (its x-featurehub header) to the
+// repository: to ProcessFeaturesForContext if it is a ContextRepository, otherwise to ProcessFeatures.
+func ProcessFeaturesFor(repository InternalRepository, header string, features []*models.FeatureState) {
+	if contextRepository, ok := repository.(ContextRepository); ok {
+		contextRepository.ProcessFeaturesForContext(header, features)
+		return
+	}
+	repository.ProcessFeatures(features)
+}
+
+// InternalRepository is the write side of the feature cache, used by edge clients.
 type InternalRepository interface {
 	ProcessFeature(feature *models.FeatureState)
 	ProcessFeatures(features []*models.FeatureState)
 	ProcessDeleteFeature(feature *models.FeatureState)
 	AddValueInterceptor(valueInterceptor FeatureValueInterceptor)
-	WithContext(context *models.Context) Context
-	IsReady() bool                                                                         // Is the repository ready, does it have its initial state?
-	ReadinessListener(context context.Context, callbackFunc func(context context.Context)) // Configure the SDK with a function to call when we're ready (up and running with some data)
-	Close()                                                                                // Close calls Close on all registered value interceptors.
+	IsReady() bool // Is the repository ready, does it have its initial state?
+	Close()        // Close calls Close on all registered value interceptors.
 }

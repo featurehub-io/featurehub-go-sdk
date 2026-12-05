@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -11,10 +12,9 @@ import (
 	"time"
 
 	client "github.com/featurehub-io/featurehub-go-sdk"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/core"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/interfaces"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/pkg/snapshot"
 	"github.com/gorilla/mux"
+	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/sirupsen/logrus"
 )
 
@@ -31,7 +31,15 @@ var (
 	storeMu sync.RWMutex
 )
 
-var fhConfig interfaces.FeatureHubConfig
+// serveStrategiesWithoutContext makes /features answer a request with no query parameters with the features and
+// their rollout strategies, for clients that evaluate them themselves (such as a Go snapshot provider without
+// SendContext, which sends no context). Left false, such a request gets the features evaluated for an empty context,
+// so those clients would get every feature's default value. The strategies expose every rule and its values, so
+// only turn this on for trusted clients.
+const serveStrategiesWithoutContext = false
+
+// features is the OpenFeature client every handler reads features through.
+var features *openfeature.Client
 
 func main() {
 	port := os.Getenv("PORT")
@@ -39,43 +47,59 @@ func main() {
 		port = "8099"
 	}
 
-	edgeURL := os.Getenv("FEATUREHUB_EDGE_URL")
-	if edgeURL == "" {
-		edgeURL = "http://localhost:8085"
-	}
+	// the server address and SDK key come from FEATUREHUB_EDGE_URL and FEATUREHUB_CLIENT_API_KEY, and it streams
+	// unless FEATUREHUB_CONNECT_INTERVAL (and FEATUREHUB_CONNECT_TYPE) choose polling
+	provider := client.New("", "")
+	provider.Logger.SetLevel(logrus.TraceLevel)
+	provider.WithWaitForData(10 * time.Second)
 
-	sdkKey := os.Getenv("FEATUREHUB_CLIENT_API_KEY")
-	if sdkKey == "" {
-		sdkKey = "845717ab-357e-4ce6-953c-2cb139974f2d/Zmv6OWy9K76IqnfeglTwSJoHbAAqhf*rjXljuNvAtoPVM4tpPIn"
-	}
-
-	cfg := client.New(edgeURL, sdkKey)
-
-	cfg.Logger.SetLevel(logrus.TraceLevel)
-
-	var err error
-	fhConfig, err = cfg.WithWaitForData(10 * time.Second).Connect()
-	if err != nil {
+	// connects to FeatureHub and waits for the first features
+	if err := openfeature.SetProviderAndWait(provider); err != nil {
 		log.Fatalf("Error connecting to FeatureHub: %s", err)
 	}
+	defer openfeature.Shutdown()
+	features = openfeature.NewDefaultClient()
 
 	r := mux.NewRouter()
 
-	r.Use(core.ContextMiddleware(fhConfig))
+	r.Use(featureContextMiddleware)
 	r.Use(loggingMiddleware)
 	r.Use(corsMiddleware)
 
 	r.HandleFunc("/name/{name}", nameHandler).Methods(http.MethodGet)
 	r.HandleFunc("/foo/{someId}", fooHandler).Methods(http.MethodGet)
 	r.HandleFunc("/health/readiness", healthHandler).Methods(http.MethodGet)
+	// the features, evaluated for the context in the query (e.g. /features?targetingKey=fred&country=nz), for this
+	// server's own clients, such as a browser using a FeatureHub JavaScript SDK pointed at it
+	var snapshotOptions []snapshot.Option
+	if serveStrategiesWithoutContext {
+		snapshotOptions = append(snapshotOptions, snapshot.WithStrategiesWithoutContext())
+	}
+	r.Handle("/features", snapshot.NewHandler(provider, snapshotOptions...)).Methods(http.MethodGet, http.MethodOptions)
 	r.HandleFunc("/todo/{user}", listTodoHandler).Methods(http.MethodGet)
 	r.HandleFunc("/todo/{user}", createTodoHandler).Methods(http.MethodPost)
 	r.HandleFunc("/todo/{user}", deleteUserHandler).Methods(http.MethodDelete)
 	r.HandleFunc("/todo/{user}/{id}/resolve", resolveHandler).Methods(http.MethodPut)
 	r.HandleFunc("/todo/{user}/{id}", deleteTodoHandler).Methods(http.MethodDelete)
 
-	log.Printf("Listening on :%s using %s with an interval of %s", port, fhConfig.(*core.Config).EdgeType(), fhConfig.Timeout())
+	log.Printf("Listening on :%s using %s with an interval of %s", port, provider.EdgeType(), provider.Timeout())
 	log.Fatal(http.ListenAndServe(":"+port, r))
+}
+
+// featureContextMiddleware puts the user named in the path into OpenFeature's transaction context, so every
+// feature read during the request is evaluated for them.
+func featureContextMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		vars := mux.Vars(r)
+		user := vars["user"]
+		if user == "" {
+			user = vars["name"]
+		}
+		if user != "" {
+			r = r.WithContext(openfeature.WithTransactionContext(r.Context(), openfeature.NewEvaluationContext(user, nil)))
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // loggingMiddleware logs the HTTP method and path for every incoming request.
@@ -91,7 +115,9 @@ func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		// If-None-Match is sent to /features, whose ETag scripts need to read
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, If-None-Match")
+		w.Header().Set("Access-Control-Expose-Headers", "ETag")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusOK)
 			return
@@ -100,27 +126,9 @@ func corsMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// hubFromRequest extracts the ContextFeatureHub from the request context.
-// Writes a 500 and returns nil if the hub is not present.
-func hubFromRequest(w http.ResponseWriter, r *http.Request) *core.ContextFeatureHub {
-	hub, err := core.NewFromContext(r.Context())
-	if err != nil {
-		http.Error(w, "featurehub not available", http.StatusInternalServerError)
-		return nil
-	}
-	return hub
-}
-
 // nameHandler returns "HELLO WORLD" or "hello world" depending on FEATURE_TITLE_TO_UPPERCASE.
 func nameHandler(w http.ResponseWriter, r *http.Request) {
-	hub := hubFromRequest(w, r)
-	if hub == nil {
-		return
-	}
-	name := mux.Vars(r)["name"]
-	userHub := hub.WithContext(&models.Context{Userkey: name})
-
-	if uppercase, _ := userHub.GetBoolean("FEATURE_TITLE_TO_UPPERCASE"); uppercase {
+	if uppercase, _ := features.BooleanValue(r.Context(), "FEATURE_TITLE_TO_UPPERCASE", false, openfeature.EvaluationContext{}); uppercase {
 		fmt.Fprint(w, "HELLO WORLD")
 	} else {
 		fmt.Fprint(w, "hello world")
@@ -134,7 +142,7 @@ func fooHandler(w http.ResponseWriter, r *http.Request) {
 
 // healthHandler reports readiness based on whether FeatureHub has delivered data.
 func healthHandler(w http.ResponseWriter, r *http.Request) {
-	if fhConfig.IsReady() {
+	if features.State() == openfeature.ReadyState {
 		fmt.Fprint(w, "OK")
 		return
 	}
@@ -143,12 +151,7 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 
 // listTodoHandler returns the todo list for a user with feature-processed titles.
 func listTodoHandler(w http.ResponseWriter, r *http.Request) {
-	hub := hubFromRequest(w, r)
-	if hub == nil {
-		return
-	}
-	user := mux.Vars(r)["user"]
-	writeJSON(w, http.StatusOK, todoList(user, hub.WithContext(&models.Context{Userkey: user})))
+	writeJSON(w, http.StatusOK, todoList(r.Context(), mux.Vars(r)["user"]))
 }
 
 type createRequest struct {
@@ -159,10 +162,6 @@ type createRequest struct {
 
 // createTodoHandler adds a new todo for a user.
 func createTodoHandler(w http.ResponseWriter, r *http.Request) {
-	hub := hubFromRequest(w, r)
-	if hub == nil {
-		return
-	}
 	user := mux.Vars(r)["user"]
 
 	var req createRequest
@@ -175,15 +174,11 @@ func createTodoHandler(w http.ResponseWriter, r *http.Request) {
 	store[user] = append(userTodos(user), &Todo{ID: req.ID, Title: req.Title, Resolved: req.Resolved})
 	storeMu.Unlock()
 
-	writeJSON(w, http.StatusCreated, todoList(user, hub.WithContext(&models.Context{Userkey: user})))
+	writeJSON(w, http.StatusCreated, todoList(r.Context(), user))
 }
 
 // resolveHandler marks a specific todo as resolved.
 func resolveHandler(w http.ResponseWriter, r *http.Request) {
-	hub := hubFromRequest(w, r)
-	if hub == nil {
-		return
-	}
 	vars := mux.Vars(r)
 	user, id := vars["user"], vars["id"]
 
@@ -202,15 +197,11 @@ func resolveHandler(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	writeJSON(w, http.StatusOK, todoList(user, hub.WithContext(&models.Context{Userkey: user})))
+	writeJSON(w, http.StatusOK, todoList(r.Context(), user))
 }
 
 // deleteTodoHandler removes a specific todo.
 func deleteTodoHandler(w http.ResponseWriter, r *http.Request) {
-	hub := hubFromRequest(w, r)
-	if hub == nil {
-		return
-	}
 	vars := mux.Vars(r)
 	user, id := vars["user"], vars["id"]
 
@@ -230,7 +221,7 @@ func deleteTodoHandler(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	writeJSON(w, http.StatusOK, todoList(user, hub.WithContext(&models.Context{Userkey: user})))
+	writeJSON(w, http.StatusOK, todoList(r.Context(), user))
 }
 
 // deleteUserHandler removes all todos for a user.
@@ -244,15 +235,16 @@ func deleteUserHandler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// todoList returns a user's todos with feature-flag-processed titles.
-func todoList(user string, hub interfaces.FeatureHubContext) []Todo {
+// todoList returns a user's todos with feature-flag-processed titles. Features are evaluated for the user in the
+// request's transaction context.
+func todoList(ctx context.Context, user string) []Todo {
 	storeMu.RLock()
 	todos := userTodos(user)
 	result := make([]Todo, 0, len(todos))
 	for _, todo := range todos {
 		result = append(result, Todo{
 			ID:       todo.ID,
-			Title:    processTitle(hub, todo.Title),
+			Title:    processTitle(ctx, todo.Title),
 			Resolved: todo.Resolved,
 		})
 	}
@@ -261,33 +253,40 @@ func todoList(user string, hub interfaces.FeatureHubContext) []Todo {
 	return result
 }
 
+// hasValue reports whether a feature was read and has a value set (FeatureHub features with no value are
+// reported with the DISABLED reason):
+func hasValue(details openfeature.ResolutionDetail, err error) bool {
+	return err == nil && details.Reason != openfeature.DisabledReason
+}
+
 // processTitle applies active feature flags to a todo title.
 //
 //   - FEATURE_STRING: if set, appends the string value to "buy" todos.
-//   - FEATURE_NUMBER: if set, appends the number value to "pay" todos.
+//   - FEATURE_NUMBER: if set, appends the number value to "pay" todos (the shortest decimal that reads back as it,
+//     with no fraction for a whole number, as the todo-server tests expect).
 //   - FEATURE_JSON:   if set, appends json["foo"] to "find" todos.
 //   - FEATURE_TITLE_TO_UPPERCASE: if enabled, uppercases the final title.
-func processTitle(hub interfaces.FeatureHubContext, title string) string {
+func processTitle(ctx context.Context, title string) string {
 	newTitle := title
+	noAttributes := openfeature.EvaluationContext{}
 
-	if str, err := hub.GetString("FEATURE_STRING"); err == nil && str != nil && title == "buy" {
-		newTitle = fmt.Sprintf("%s %s", title, *str)
+	if str, err := features.StringValueDetails(ctx, "FEATURE_STRING", "", noAttributes); hasValue(str.ResolutionDetail, err) && title == "buy" {
+		newTitle = fmt.Sprintf("%s %s", title, str.Value)
 	}
 
-	if num, err := hub.GetNumber("FEATURE_NUMBER"); err == nil && num != nil && title == "pay" {
-		newTitle = fmt.Sprintf("%s %g", title, *num)
+	if num, err := features.FloatValueDetails(ctx, "FEATURE_NUMBER", 0, noAttributes); hasValue(num.ResolutionDetail, err) && title == "pay" {
+		newTitle = fmt.Sprintf("%s %g", title, num.Value)
 	}
 
-	if rawJSON, err := hub.GetRawJSON("FEATURE_JSON"); err == nil && rawJSON != nil && title == "find" {
-		var obj map[string]interface{}
-		if json.Unmarshal([]byte(*rawJSON), &obj) == nil {
-			if foo, ok := obj["foo"].(string); ok {
-				newTitle = fmt.Sprintf("%s %s", title, foo)
+	if obj, err := features.ObjectValueDetails(ctx, "FEATURE_JSON", nil, noAttributes); hasValue(obj.ResolutionDetail, err) && title == "find" {
+		if fields, ok := obj.Value.(map[string]any); ok {
+			if foo, ok := fields["foo"]; ok {
+				newTitle = fmt.Sprintf("%s %v", title, foo)
 			}
 		}
 	}
 
-	if uppercase, _ := hub.GetBoolean("FEATURE_TITLE_TO_UPPERCASE"); uppercase {
+	if uppercase, _ := features.BooleanValue(ctx, "FEATURE_TITLE_TO_UPPERCASE", false, noAttributes); uppercase {
 		newTitle = strings.ToUpper(newTitle)
 	}
 

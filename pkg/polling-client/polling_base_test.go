@@ -3,7 +3,7 @@ package pollingclient
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -31,7 +31,7 @@ func newTestBase(handler http.HandlerFunc, frequency time.Duration) (*PollingBas
 		srv.URL+"/features?apiKey=test-key",
 		frequency,
 		5*time.Second,
-		func(envs []*models.FeatureEnvironmentCollection) { received = envs },
+		func(envs []*models.FeatureEnvironmentCollection, _ string) { received = envs },
 		newTestLogger(),
 	)
 	return pb, srv, received
@@ -55,7 +55,7 @@ func TestAttributeHeaderNonEmpty(t *testing.T) {
 
 	const header = "country=Thailand"
 	h := sha256.Sum256([]byte(header))
-	expectedSha := base64.URLEncoding.EncodeToString(h[:])
+	expectedSha := hex.EncodeToString(h[:])
 
 	pb.AttributeHeader(header)
 
@@ -63,32 +63,6 @@ func TestAttributeHeaderNonEmpty(t *testing.T) {
 	defer pb.mu.Unlock()
 	assert.Equal(t, header, pb.header)
 	assert.Equal(t, expectedSha, pb.shaHeader)
-}
-
-// --- parseCacheControl ---
-
-func TestParseCacheControlUpdatesFrequency(t *testing.T) {
-	pb := newPollingBase("http://example.com/features?apiKey=x", time.Minute, time.Second, nil, newTestLogger())
-
-	pb.parseCacheControl("public, max-age=30")
-
-	assert.Equal(t, 30*time.Second, pb.Frequency())
-}
-
-func TestParseCacheControlIgnoresZero(t *testing.T) {
-	pb := newPollingBase("http://example.com/features?apiKey=x", time.Minute, time.Second, nil, newTestLogger())
-
-	pb.parseCacheControl("max-age=0")
-
-	assert.Equal(t, time.Minute, pb.Frequency())
-}
-
-func TestParseCacheControlIgnoresAbsent(t *testing.T) {
-	pb := newPollingBase("http://example.com/features?apiKey=x", time.Minute, time.Second, nil, newTestLogger())
-
-	pb.parseCacheControl("no-cache")
-
-	assert.Equal(t, time.Minute, pb.Frequency())
 }
 
 // --- Stop ---
@@ -151,7 +125,7 @@ func TestPollDeliversFeaturesOn200(t *testing.T) {
 		srv.URL+"/features?apiKey=test",
 		time.Minute,
 		5*time.Second,
-		func(e []*models.FeatureEnvironmentCollection) { received = e },
+		func(e []*models.FeatureEnvironmentCollection, _ string) { received = e },
 		newTestLogger(),
 	)
 
@@ -174,7 +148,7 @@ func TestPollNoCallbackOn304(t *testing.T) {
 		srv.URL+"/features?apiKey=test",
 		time.Minute,
 		5*time.Second,
-		func(_ []*models.FeatureEnvironmentCollection) { callbackCalled = true },
+		func(_ []*models.FeatureEnvironmentCollection, _ string) { callbackCalled = true },
 		newTestLogger(),
 	)
 
@@ -190,7 +164,7 @@ func TestPollReturnsHTTPErrorOn404(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	pb := newPollingBase(srv.URL+"/features?apiKey=test", time.Minute, 5*time.Second, func(_ []*models.FeatureEnvironmentCollection) {}, newTestLogger())
+	pb := newPollingBase(srv.URL+"/features?apiKey=test", time.Minute, 5*time.Second, func(_ []*models.FeatureEnvironmentCollection, _ string) {}, newTestLogger())
 
 	err := pb.Poll()
 
@@ -215,7 +189,7 @@ func TestPollStopsAndDeliversFeaturesOn236(t *testing.T) {
 		srv.URL+"/features?apiKey=test",
 		time.Minute,
 		5*time.Second,
-		func(e []*models.FeatureEnvironmentCollection) { received = e },
+		func(e []*models.FeatureEnvironmentCollection, _ string) { received = e },
 		newTestLogger(),
 	)
 
@@ -249,7 +223,7 @@ func TestPollSendsETagOnSubsequentRequest(t *testing.T) {
 		srv.URL+"/features?apiKey=test",
 		time.Minute,
 		5*time.Second,
-		func(_ []*models.FeatureEnvironmentCollection) {},
+		func(_ []*models.FeatureEnvironmentCollection, _ string) {},
 		newTestLogger(),
 	)
 
@@ -271,7 +245,7 @@ func TestPollSendsContextHeader(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	pb := newPollingBase(srv.URL+"/features?apiKey=test", time.Minute, 5*time.Second, func(_ []*models.FeatureEnvironmentCollection) {}, newTestLogger())
+	pb := newPollingBase(srv.URL+"/features?apiKey=test", time.Minute, 5*time.Second, func(_ []*models.FeatureEnvironmentCollection, _ string) {}, newTestLogger())
 	const header = "userkey=bob"
 	pb.AttributeHeader(header)
 
@@ -279,7 +253,7 @@ func TestPollSendsContextHeader(t *testing.T) {
 
 	assert.Equal(t, header, receivedXFH)
 	h := sha256.Sum256([]byte(header))
-	assert.Equal(t, base64.URLEncoding.EncodeToString(h[:]), receivedContextSha)
+	assert.Equal(t, hex.EncodeToString(h[:]), receivedContextSha, "lowercase hex, as the JavaScript and Dart SDKs send it")
 }
 
 func TestPollDefaultContextShaIsZero(t *testing.T) {
@@ -292,14 +266,15 @@ func TestPollDefaultContextShaIsZero(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	pb := newPollingBase(srv.URL+"/features?apiKey=test", time.Minute, 5*time.Second, func(_ []*models.FeatureEnvironmentCollection) {}, newTestLogger())
+	pb := newPollingBase(srv.URL+"/features?apiKey=test", time.Minute, 5*time.Second, func(_ []*models.FeatureEnvironmentCollection, _ string) {}, newTestLogger())
 
 	require.NoError(t, pb.Poll())
 
 	assert.Equal(t, "0", receivedContextSha)
 }
 
-func TestPollCacheControlUpdatesFrequency(t *testing.T) {
+// Cache-Control is for HTTP caches: it never changes the polling interval (featurehub_edge.polling.poll_interval)
+func TestPollCacheControlIsNotRead(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=45")
 		w.Header().Set("Content-Type", "application/json")
@@ -307,11 +282,11 @@ func TestPollCacheControlUpdatesFrequency(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	pb := newPollingBase(srv.URL+"/features?apiKey=test", time.Minute, 5*time.Second, func(_ []*models.FeatureEnvironmentCollection) {}, newTestLogger())
+	pb := newPollingBase(srv.URL+"/features?apiKey=test", time.Minute, 5*time.Second, func(_ []*models.FeatureEnvironmentCollection, _ string) {}, newTestLogger())
 
 	require.NoError(t, pb.Poll())
 
-	assert.Equal(t, 45*time.Second, pb.Frequency())
+	assert.Equal(t, time.Minute, pb.Frequency())
 }
 
 // --- Hooks ---
@@ -324,7 +299,7 @@ func TestPreloadAbortSkipsPoll(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	pb := newPollingBase(srv.URL+"/features?apiKey=test", time.Minute, 5*time.Second, func(_ []*models.FeatureEnvironmentCollection) {}, newTestLogger())
+	pb := newPollingBase(srv.URL+"/features?apiKey=test", time.Minute, 5*time.Second, func(_ []*models.FeatureEnvironmentCollection, _ string) {}, newTestLogger())
 	pb.Preload = func(_ *http.Request, _ string) bool { return true }
 
 	err := pb.Poll()
@@ -345,7 +320,7 @@ func TestPostloadAbortSuppressesProcessing(t *testing.T) {
 		srv.URL+"/features?apiKey=test",
 		time.Minute,
 		5*time.Second,
-		func(_ []*models.FeatureEnvironmentCollection) { callbackCalled = true },
+		func(_ []*models.FeatureEnvironmentCollection, _ string) { callbackCalled = true },
 		newTestLogger(),
 	)
 	pb.Postload = func(_ *http.Response) bool { return true }
@@ -368,7 +343,7 @@ func TestPostdecodeAbortSuppressesCallback(t *testing.T) {
 		srv.URL+"/features?apiKey=test",
 		time.Minute,
 		5*time.Second,
-		func(_ []*models.FeatureEnvironmentCollection) { callbackCalled = true },
+		func(_ []*models.FeatureEnvironmentCollection, _ string) { callbackCalled = true },
 		newTestLogger(),
 	)
 	pb.Postdecode = func(_ []*models.FeatureEnvironmentCollection) bool { return true }
@@ -400,7 +375,7 @@ func TestPollConcurrentCallsCoalesce(t *testing.T) {
 		srv.URL+"/features?apiKey=test",
 		time.Minute,
 		5*time.Second,
-		func(_ []*models.FeatureEnvironmentCollection) { callbackCount++ },
+		func(_ []*models.FeatureEnvironmentCollection, _ string) { callbackCount++ },
 		newTestLogger(),
 	)
 
@@ -440,7 +415,7 @@ func TestPollOn236WithNoEnvironmentsDoesNotReportNoEnvironments(t *testing.T) {
 
 	called := false
 	pb := newPollingBase(srv.URL+"/features?apiKey=test-key", time.Minute, 5*time.Second,
-		func(envs []*models.FeatureEnvironmentCollection) { called = true }, newTestLogger())
+		func(envs []*models.FeatureEnvironmentCollection, _ string) { called = true }, newTestLogger())
 
 	decoded := false
 	pb.Postdecode = func(_ []*models.FeatureEnvironmentCollection) bool { decoded = true; return false }
@@ -449,4 +424,72 @@ func TestPollOn236WithNoEnvironmentsDoesNotReportNoEnvironments(t *testing.T) {
 	assert.True(t, pb.Stopped())
 	assert.False(t, called, "an empty list with a 236 is just the stop, not 'no environments'")
 	assert.True(t, decoded, "the Postdecode hook still sees the decoded response")
+}
+
+// The protocol's sdk-version and query-parameter-order checks: apiKey (each, in order), contextSha, sdk_version.
+func TestPollSendsSDKVersionAfterContextSha(t *testing.T) {
+	var rawQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode([]*models.FeatureEnvironmentCollection{})
+	}))
+	defer srv.Close()
+
+	pb := newPollingBase(srv.URL+"/features?apiKey=ling/orm*tofu&apiKey=ling/orm*juad", time.Minute, 5*time.Second, func(_ []*models.FeatureEnvironmentCollection, _ string) {}, newTestLogger())
+	pb.ExtraHeaders(map[string]string{"sdk_version": "7"})
+	require.NoError(t, pb.Poll())
+
+	assert.Equal(t, "apiKey=ling/orm*tofu&apiKey=ling/orm*juad&contextSha=0&sdk_version=2", rawQuery)
+}
+
+// A poll whose context changes while it is in flight is not delivered: it is made again for the new context, which
+// is what the features are delivered for.
+func TestAPollForAnOldContextIsRepeatedForTheNewOne(t *testing.T) {
+	var pb *PollingBase
+	var requests []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Header.Get("x-featurehub"))
+		if len(requests) == 1 {
+			pb.AttributeHeader("userkey=orm") // the context changes while the first poll is in flight
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `"char-siu"`)
+		json.NewEncoder(w).Encode([]*models.FeatureEnvironmentCollection{{ID: "env", Features: []*models.FeatureState{}}})
+	}))
+	defer srv.Close()
+
+	var delivered []string
+	pb = newPollingBase(srv.URL+"/features?apiKey=test", time.Minute, 5*time.Second, func(_ []*models.FeatureEnvironmentCollection, header string) {
+		delivered = append(delivered, header)
+	}, newTestLogger())
+	pb.AttributeHeader("userkey=ling")
+
+	require.NoError(t, pb.Poll())
+
+	assert.Equal(t, []string{"userkey=ling", "userkey=orm"}, requests)
+	assert.Equal(t, []string{"userkey=orm"}, delivered, "only the new context's features are delivered")
+}
+
+// The ETag belongs to the context it was received for, so a new context's first poll sends none:
+func TestANewContextDropsTheETag(t *testing.T) {
+	var ifNoneMatch []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ifNoneMatch = append(ifNoneMatch, r.Header.Get("if-none-match"))
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `"fiona"`)
+		json.NewEncoder(w).Encode([]*models.FeatureEnvironmentCollection{{ID: "env", Features: []*models.FeatureState{}}})
+	}))
+	defer srv.Close()
+
+	pb := newPollingBase(srv.URL+"/features?apiKey=test", time.Minute, 5*time.Second, func(_ []*models.FeatureEnvironmentCollection, _ string) {}, newTestLogger())
+	pb.AttributeHeader("userkey=ling")
+	require.NoError(t, pb.Poll())
+	require.NoError(t, pb.Poll())
+	pb.AttributeHeader("userkey=ling") // the same context keeps it
+	require.NoError(t, pb.Poll())
+	pb.AttributeHeader("userkey=orm")
+	require.NoError(t, pb.Poll())
+
+	assert.Equal(t, []string{"", `"fiona"`, `"fiona"`, ""}, ifNoneMatch)
 }

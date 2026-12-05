@@ -180,7 +180,7 @@ func TestInterceptorGetBooleanWithBoolOverride(t *testing.T) {
 	seedRepo(repo) // "flag" starts as false
 	repo.AddValueInterceptor(interceptorThatMatches(true))
 
-	value, err := repo.GetBoolean(context.TODO(), "flag")
+	value, err := getBoolean(repo, "flag")
 
 	require.NoError(t, err)
 	assert.True(t, value, "GetBoolean should return the interceptor's override value")
@@ -191,7 +191,7 @@ func TestInterceptorGetBooleanWithStringOverride(t *testing.T) {
 	seedRepo(repo)
 	repo.AddValueInterceptor(interceptorThatMatches("true")) // string → bool conversion
 
-	value, err := repo.GetBoolean(context.TODO(), "flag")
+	value, err := getBoolean(repo, "flag")
 
 	require.NoError(t, err)
 	assert.True(t, value)
@@ -202,7 +202,7 @@ func TestInterceptorGetNumberWithOverride(t *testing.T) {
 	seedRepo(repo) // "count" starts as 42
 	repo.AddValueInterceptor(interceptorThatMatches(float64(99)))
 
-	value, err := repo.GetNumber(context.TODO(), "count")
+	value, err := getNumber(repo, "count")
 
 	require.NoError(t, err)
 	require.NotNil(t, value)
@@ -214,7 +214,7 @@ func TestInterceptorGetStringWithOverride(t *testing.T) {
 	seedRepo(repo) // "label" starts as "default"
 	repo.AddValueInterceptor(interceptorThatMatches("overridden"))
 
-	value, err := repo.GetString(context.TODO(), "label")
+	value, err := getString(repo, "label")
 
 	require.NoError(t, err)
 	require.NotNil(t, value)
@@ -273,11 +273,11 @@ func TestInterceptorCanTargetSpecificKey(t *testing.T) {
 		return nil, false
 	}))
 
-	flagValue, err := repo.GetBoolean(context.TODO(), "flag")
+	flagValue, err := getBoolean(repo, "flag")
 	require.NoError(t, err)
 	assert.True(t, flagValue, "interceptor override should apply to 'flag'")
 
-	labelValue, err := repo.GetString(context.TODO(), "label")
+	labelValue, err := getString(repo, "label")
 	require.NoError(t, err)
 	require.NotNil(t, labelValue)
 	assert.Equal(t, "default", *labelValue, "non-targeted key should use stored value")
@@ -412,10 +412,9 @@ func TestFeatureReadsWhileFeaturesChange(t *testing.T) {
 		_, _, value, err := repo.GetFeature(context.Background(), "a")
 		assert.NoError(t, err)
 		assert.Equal(t, true, value)
-		repo.Properties(context.Background(), "a")
-		repo.AllKeys()
-		repo.GetFeatures()
+		properties(repo, "a")
 	}
 	wg.Wait()
-	assert.Equal(t, []string{"a"}, repo.AllKeys())
+	assert.Len(t, repo.featureMap(), 1)
+	assert.Contains(t, repo.featureMap(), "a")
 }

@@ -146,3 +146,24 @@ func TestPercentageWithAttributesDoesNotMatchOnAttributesAlone(t *testing.T) {
 	_, matched = ss.Calculate(&Context{Country: "new_zealand"}, "feature")
 	assert.False(t, matched)
 }
+
+func TestStrategyAttributesMatchStringAndListValues(t *testing.T) {
+	strategy := func(fieldName, attributeType string, values ...interface{}) Strategies {
+		return Strategies{{ID: "s1", Value: true, Attributes: []*StrategyAttribute{
+			{ID: "a1", Conditional: strategies.ConditionalEquals, FieldName: fieldName, Type: attributeType, Values: values},
+		}}}
+	}
+	matches := func(ss Strategies, custom map[string]interface{}) bool {
+		return ss.Match(&Context{Custom: custom}, "feature") != nil
+	}
+
+	// values from a URL are all strings
+	assert.True(t, matches(strategy("age", strategies.TypeNumber, float64(28)), map[string]interface{}{"age": "28"}))
+	assert.True(t, matches(strategy("member", strategies.TypeBoolean, true), map[string]interface{}{"member": "true"}))
+	// and numbers can be compared as strings
+	assert.True(t, matches(strategy("shop", strategies.TypeString, "42"), map[string]interface{}{"shop": 42}))
+
+	// a list matches if any of its values does
+	assert.True(t, matches(strategy("tags", strategies.TypeString, "wonder"), map[string]interface{}{"tags": []string{"always", "wonder"}}))
+	assert.False(t, matches(strategy("tags", strategies.TypeString, "silent"), map[string]interface{}{"tags": []any{"always", "wonder"}}))
+}

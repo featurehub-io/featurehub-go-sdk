@@ -1,8 +1,10 @@
 package models
 
 import (
+	"math"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -69,7 +71,7 @@ func TestGenerateHeaderAllStandardFieldsSorted(t *testing.T) {
 		Version:  "1.0.0",
 	}
 	// Parts sorted alphabetically: country, device, platform, session, userkey, version
-	expected := "country=new_zealand&device=desktop&platform=macos&session=s1&userkey=bob&version=1.0.0"
+	expected := "country=new_zealand,device=desktop,platform=macos,session=s1,userkey=bob,version=1.0.0"
 	assert.Equal(t, expected, c.GenerateHeader())
 }
 
@@ -84,12 +86,12 @@ func TestGenerateHeaderCustomAttributeMixedWithStandard(t *testing.T) {
 		Custom:  map[string]interface{}{"plan": "pro"},
 	}
 	// sorted: plan, userkey
-	assert.Equal(t, "plan=pro&userkey=carol", c.GenerateHeader())
+	assert.Equal(t, "plan=pro,userkey=carol", c.GenerateHeader())
 }
 
 func TestGenerateHeaderURLEncodesUserkey(t *testing.T) {
 	c := &Context{Userkey: "user name+special"}
-	assert.Equal(t, "userkey=user+name%2Bspecial", c.GenerateHeader())
+	assert.Equal(t, "userkey=user%20name%2Bspecial", c.GenerateHeader())
 }
 
 func TestGenerateHeaderURLEncodesVersion(t *testing.T) {
@@ -99,10 +101,30 @@ func TestGenerateHeaderURLEncodesVersion(t *testing.T) {
 
 func TestGenerateHeaderURLEncodesCustomValue(t *testing.T) {
 	c := &Context{Custom: map[string]interface{}{"note": "hello world"}}
-	assert.Equal(t, "note=hello+world", c.GenerateHeader())
+	assert.Equal(t, "note=hello%20world", c.GenerateHeader())
 }
 
 func TestGenerateHeaderCustomNonStringValueFormattedAsString(t *testing.T) {
 	c := &Context{Custom: map[string]interface{}{"count": float64(42)}}
 	assert.Equal(t, "count=42", c.GenerateHeader())
+}
+
+func TestGenerateHeaderJoinsListValuesWithCommas(t *testing.T) {
+	c := &Context{Userkey: "fred", Custom: map[string]interface{}{"tags": []any{"a", "b,c"}, "country2": "nz"}}
+	// the separating commas are not encoded; commas inside the joined values are
+	assert.Equal(t, "country2=nz,tags=a%2Cb%2Cc,userkey=fred", c.GenerateHeader())
+}
+
+func TestWireValues(t *testing.T) {
+	assert.Equal(t, "3", WireValue(3.0), "a whole float has no fraction")
+	assert.Equal(t, "3.5", WireValue(3.5))
+	assert.Equal(t, "NaN", WireValue(math.NaN()))
+	assert.Equal(t, "Infinity", WireValue(math.Inf(1)))
+	assert.Equal(t, "1e+21", WireValue(1e21))
+	assert.Equal(t, "1e-7", WireValue(1e-7))
+	assert.Equal(t, "42", WireValue(int64(42)))
+	assert.Equal(t, "true", WireValue(true))
+	assert.Equal(t, "2026-11-17T02:47:28Z", WireValue(time.Date(2026, 11, 17, 15, 47, 28, 0, time.FixedZone("NZDT", 13*3600))))
+	assert.Equal(t, []string{"ling", "2", "false"}, WireValues([]any{"ling", 2, false}))
+	assert.Equal(t, []string{"orm"}, WireValues("orm"))
 }

@@ -1,0 +1,139 @@
+package core
+
+import (
+	"fmt"
+	"sync"
+
+	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+)
+
+// connectionEvents are the repository's connection_failed and environment_stale flags and their listeners (the
+// protocol's repository.connection_events): each is broadcast once, when it first happens; a listener added later
+// is told at once (connection_failed first); a listener that panics is logged, and the others are still told.
+type connectionEvents struct {
+	mu        sync.Mutex
+	happened  []models.ConnectionEvent // in the order they happened, each once
+	listeners map[int]models.ConnectionEventListener
+	next      int
+}
+
+// has reports whether event has happened:
+func (e *connectionEvents) has(event models.ConnectionEvent) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, happened := range e.happened {
+		if happened == event {
+			return true
+		}
+	}
+	return false
+}
+
+// mark records event and tells the listeners, unless it had already happened. It reports whether this was the
+// first time.
+func (r *ClientFeatureHubRepository) markConnectionEvent(event models.ConnectionEvent) bool {
+	e := &r.connection
+	e.mu.Lock()
+	for _, happened := range e.happened {
+		if happened == event {
+			e.mu.Unlock()
+			return false
+		}
+	}
+	e.happened = append(e.happened, event)
+	listeners := make([]models.ConnectionEventListener, 0, len(e.listeners))
+	for i := 0; i < e.next; i++ {
+		if listener, ok := e.listeners[i]; ok {
+			listeners = append(listeners, listener)
+		}
+	}
+	e.mu.Unlock()
+
+	for _, listener := range listeners {
+		r.tellConnectionEvent(listener, event)
+	}
+	return true
+}
+
+// tellConnectionEvent calls a listener, logging rather than passing on a panic:
+func (r *ClientFeatureHubRepository) tellConnectionEvent(listener models.ConnectionEventListener, event models.ConnectionEvent) {
+	defer func() {
+		if recovered := recover(); recovered != nil && r.logger != nil {
+			r.logger.WithField("event", event).Error(fmt.Sprintf("a connection event listener failed: %v", recovered))
+		}
+	}()
+	listener(event)
+}
+
+// ConnectionFailed reports whether the source stopped for good with an error (models.ConnectionFailed).
+func (r *ClientFeatureHubRepository) ConnectionFailed() bool {
+	return r.connection.has(models.ConnectionFailed)
+}
+
+// EnvironmentStale reports whether FeatureHub said the environment will not be updated again
+// (models.EnvironmentStale).
+func (r *ClientFeatureHubRepository) EnvironmentStale() bool {
+	return r.connection.has(models.EnvironmentStale)
+}
+
+// AddConnectionEventListener adds a listener told when the connection fails for good or the environment goes
+// stale, each once. If either has already happened, the listener is told at once (ConnectionFailed first, then
+// EnvironmentStale), so a listener added late misses nothing. It returns a function that removes the listener.
+func (r *ClientFeatureHubRepository) AddConnectionEventListener(listener models.ConnectionEventListener) func() {
+	e := &r.connection
+	e.mu.Lock()
+	if e.listeners == nil {
+		e.listeners = map[int]models.ConnectionEventListener{}
+	}
+	id := e.next
+	e.next++
+	e.listeners[id] = listener
+	var past []models.ConnectionEvent
+	for _, event := range []models.ConnectionEvent{models.ConnectionFailed, models.EnvironmentStale} {
+		for _, happened := range e.happened {
+			if happened == event {
+				past = append(past, event)
+			}
+		}
+	}
+	e.mu.Unlock()
+
+	for _, event := range past {
+		r.tellConnectionEvent(listener, event)
+	}
+	return func() {
+		e.mu.Lock()
+		delete(e.listeners, id)
+		e.mu.Unlock()
+	}
+}
+
+// ConnectionFailed reports whether the provider's source stopped for good with an error (the SDK key was rejected,
+// FeatureHub sent a failure, or the reconnect policy gave up). False once the provider is shut down.
+func (c *Config) ConnectionFailed() bool {
+	if repository := c.repo(); repository != nil {
+		return repository.ConnectionFailed()
+	}
+	return false
+}
+
+// EnvironmentStale reports whether FeatureHub said the environment will not be updated again (a 236, or
+// edge.stale). False once the provider is shut down.
+func (c *Config) EnvironmentStale() bool {
+	if repository := c.repo(); repository != nil {
+		return repository.EnvironmentStale()
+	}
+	return false
+}
+
+// AddConnectionEventListener adds a listener told when the provider's source stops for good: ConnectionFailed or
+// EnvironmentStale, each once, and at once if it has already happened (see the repository's). It is called after
+// the provider's OpenFeature event (PROVIDER_ERROR or PROVIDER_STALE) is emitted. It returns a function that removes
+// the listener; on a shut-down provider the listener is never called.
+func (c *Config) AddConnectionEventListener(listener models.ConnectionEventListener) func() {
+	repository := c.repo()
+	if repository == nil {
+		return func() {}
+	}
+	return repository.AddConnectionEventListener(listener)
+}

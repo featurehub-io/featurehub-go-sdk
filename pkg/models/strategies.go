@@ -1,11 +1,11 @@
 package models
 
 import (
-	"fmt"
 	"math"
+	"strings"
+	"time"
 
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/strategies"
-	"github.com/google/uuid"
 	"github.com/twmb/murmur3"
 )
 
@@ -40,34 +40,41 @@ type StrategyAttribute struct {
 	Type        string        `json:"type"`
 }
 
-func (ss Strategies) getPercentageAttributes(cc *Context, percentageAttributes *[]string) string {
+// percentageKey is the key a strategy places the context by (rollout-strategies.yaml
+// algorithm.percentage_key_for): the context's default key (session, else userkey) when the strategy names no
+// percentage attributes, otherwise each named attribute's part (see Context.ForPercentage) joined by "$". It is
+// only asked for when there is a default key or the strategy names attributes.
+func (ss Strategies) percentageKey(cc *Context, percentageAttributes *[]string) string {
 	if percentageAttributes == nil || len(*percentageAttributes) == 0 {
-		if key, ok := cc.UniqueKey(); !ok {
-			cc.Session = uuid.New().String()
-			logger.Trace("strategy: no percentage attributes or unique key, assigning a new session key")
-			return cc.Session
-		} else {
-			return key
-		}
+		key, _ := cc.UniqueKey()
+		return key
 	}
-
-	var pa = ""
-
-	for _, key := range *percentageAttributes {
-		if len(pa) > 0 {
-			pa += "$"
-		}
-
-		pa += cc.ForPercentage(key)
+	parts := make([]string, len(*percentageAttributes))
+	for i, name := range *percentageAttributes {
+		parts[i] = cc.ForPercentage(name)
 	}
-
-	return pa
+	return strings.Join(parts, "$")
 }
 
-// Calculate contains the logic to check each strategy and decide which one applies (if any):
+// Calculate contains the logic to check each strategy and decide which one applies (if any), at the current time:
 func (ss Strategies) Calculate(clientContext *Context, featureId string) (interface{}, bool) {
+	if strategy := ss.Match(clientContext, featureId); strategy != nil {
+		return strategy.Value, true
+	}
+	return nil, false
+}
+
+// Match returns the first strategy that matches the context (whose Value is the feature's value for it) at the
+// current time, or nil if none does:
+func (ss Strategies) Match(clientContext *Context, featureId string) *Strategy {
+	return ss.MatchAt(clientContext, featureId, time.Now())
+}
+
+// MatchAt is Match with now as the current time: the time a DATE or DATETIME attribute uses when the context doesn't
+// supply it.
+func (ss Strategies) MatchAt(clientContext *Context, featureId string, now time.Time) *Strategy {
 	if clientContext == nil || len(ss) == 0 {
-		return nil, false
+		return nil
 	}
 
 	var percentage *int32 = nil
@@ -78,7 +85,8 @@ func (ss Strategies) Calculate(clientContext *Context, featureId string) (interf
 	// Go through the available strategies
 	// remember each strategy can have a different set of percentage attributes, but the total percentage accumulated
 	// must be kept as we walk through.
-	for _, strategy := range ss {
+	for i := range ss {
+		strategy := &ss[i]
 		logger.Tracef("Checking strategy (%s)", strategy.ID)
 
 		hasNoAttributes := strategy.Attributes == nil || len(strategy.Attributes) == 0
@@ -87,7 +95,7 @@ func (ss Strategies) Calculate(clientContext *Context, featureId string) (interf
 			hasPercentageKeys := strategy.PercentageAttributes != nil && len(*strategy.PercentageAttributes) > 0
 
 			if hasDefaultPercentageKey || hasPercentageKeys {
-				newPercentageKey := ss.getPercentageAttributes(clientContext, strategy.PercentageAttributes) + featureId
+				newPercentageKey := ss.percentageKey(clientContext, strategy.PercentageAttributes) + featureId
 
 				if _, ok := basePercentage[newPercentageKey]; !ok {
 					logger.Tracef("strategy: not seen percentage key `%s`, storing new record", newPercentageKey)
@@ -113,13 +121,13 @@ func (ss Strategies) Calculate(clientContext *Context, featureId string) (interf
 					// if we have no attributes, simply being a percentage matched so we return the strategy value
 					if hasNoAttributes {
 						logger.Trace("matched because no attributes")
-						return strategy.Value, true
+						return strategy
 					}
 
 					// there are attributes, so they have to match as well
-					if strategy.proceedWithAttributes(clientContext) {
+					if strategy.proceedWithAttributes(clientContext, now) {
 						logger.Tracef("Matched strategy with percentage (%s:%s) (%v) with matching attributes", strategy.ID, strategy.Name, *percentage)
-						return strategy.Value, true
+						return strategy
 					} else {
 						logger.Tracef("Matched percentage but did not match any attributes")
 					}
@@ -137,104 +145,50 @@ func (ss Strategies) Calculate(clientContext *Context, featureId string) (interf
 		// a strategy with a percentage only matches its attributes inside the percentage check above,
 		// so only attribute-only strategies can match here
 		if strategy.Percentage == 0 && !hasNoAttributes {
-			if strategy.proceedWithAttributes(clientContext) {
+			if strategy.proceedWithAttributes(clientContext, now) {
 				logger.Tracef("Matched strategy (%s:%s)", strategy.ID, strategy.Name)
-				return strategy.Value, true
+				return strategy
 			}
 		}
 	}
 
-	return nil, false
+	return nil
 }
 
-// proceedWithPercentage contains the logic to match attribute-based rules on the rest of the client context:
-func (s Strategy) proceedWithAttributes(clientContext *Context) bool {
+// proceedWithAttributes reports whether every one of the strategy's attributes matches the context at now
+// (rollout-strategies.yaml algorithm.attributes_match):
+//   - the context's value of the attribute (Context.Attribute); for a DATE or DATETIME attribute the
+//     context doesn't supply (or "now" given as an empty list), today's UTC date or the time now, to the second
+//   - absent: no match; a list is its non-nil elements, which match if ANY does (an empty list never matches)
+func (s Strategy) proceedWithAttributes(clientContext *Context, now time.Time) bool {
 	for _, sa := range s.Attributes {
+		if sa == nil {
+			continue
+		}
 
-		// Handle each different client-context attribute:
-		switch sa.FieldName {
-
-		// Match by country name:
-		case strategies.FieldNameCountry:
-			matched, err := sa.matchType(sa.Values, fmt.Sprintf("%s", clientContext.Country))
-			if err != nil {
-				logger.WithError(err).Error("Unable to match type")
-			}
-			if matched {
-				continue
-			}
-			logger.Tracef("Didn't match attribute strategy (%s:%s = %v) for country: %v\n", sa.ID, sa.FieldName, sa.Values, clientContext.Country)
+		supplied, ok := clientContext.Attribute(sa.FieldName)
+		list, isList := asList(supplied)
+		if (!ok || isList && len(list) == 0 && strings.EqualFold(sa.FieldName, "now")) &&
+			(sa.Type == strategies.TypeDate || sa.Type == strategies.TypeDateTime) {
+			supplied, ok, isList = strategies.NowFor(sa.Type, now), true, false
+		}
+		if !ok {
+			logger.Tracef("Didn't match attribute strategy (%s:%s): the context has no %s", sa.ID, sa.FieldName, sa.FieldName)
 			return false
+		}
+		if !isList {
+			list = []interface{}{supplied}
+		}
 
-		// Match by device type:
-		case strategies.FieldNameDevice:
-			matched, err := sa.matchType(sa.Values, fmt.Sprintf("%s", clientContext.Device))
-			if err != nil {
-				logger.WithError(err).Error("Unable to match type")
+		matched := false
+		for _, element := range list {
+			if element != nil && sa.matches(element) {
+				matched = true
+				break
 			}
-			if matched {
-				continue
-			}
-			logger.Tracef("Didn't match attribute strategy (%s:%s = %v) for device: %v\n", sa.ID, sa.FieldName, sa.Values, clientContext.Device)
-			return false
-
-		// Match by platform:
-		case strategies.FieldNamePlatform:
-			matched, err := sa.matchType(sa.Values, fmt.Sprintf("%s", clientContext.Platform))
-			if err != nil {
-				logger.WithError(err).Error("Unable to match type")
-			}
-			if matched {
-				continue
-			}
-			logger.Tracef("Didn't match attribute strategy (%s:%s = %v) for platform: %v\n", sa.ID, sa.FieldName, sa.Values, clientContext.Platform)
-			return false
-
-		// Match by userkey:
-		case strategies.FieldNameUserkey:
-			logger.Trace("Trying userkey")
-			matched, err := sa.matchType(sa.Values, fmt.Sprintf("%s", clientContext.Userkey))
-			if err != nil {
-				logger.WithError(err).Error("Unable to match type")
-			}
-			if matched {
-				continue
-			}
-			logger.Tracef("Didn't match attribute strategy (%s:%s = %v) for userkey: %v\n", sa.ID, sa.FieldName, sa.Values, clientContext.Userkey)
-			return false
-
-		// Match by version:
-		case strategies.FieldNameVersion:
-			logger.Trace("Trying version")
-			matched, err := sa.matchType(sa.Values, fmt.Sprintf("%s", clientContext.Version))
-			if err != nil {
-				logger.WithError(err).Error("Unable to match type")
-			}
-			if matched {
-				continue
-			}
-			logger.Tracef("Didn't match attribute strategy (%s:%s = %v) for version: %v\n", sa.ID, sa.FieldName, sa.Values, clientContext.Version)
-			return false
-
-		// Custom field:
-		default:
-
-			logger.Tracef("Unsupported strategy field (%s), will now try custom strategies", sa.FieldName)
-
-			// Look up the field by name in the clientContext.Custom attribute:
-			customContextValue, ok := clientContext.Custom[sa.FieldName]
-			if ok {
-				matched, err := sa.matchType(sa.Values, customContextValue)
-				if err != nil {
-					logger.WithError(err).Error("Unable to match type")
-				}
-				if matched {
-					continue
-				}
-				logger.Tracef("Didn't match custom strategy (%s:%s = %v) for version: %v\n", sa.ID, sa.FieldName, sa.Values, clientContext.Version)
-				return false
-			}
-
+		}
+		if !matched {
+			logger.Tracef("Didn't match attribute strategy (%s:%s %s %v) for %v", sa.ID, sa.FieldName, sa.Conditional, sa.Values, supplied)
 			return false
 		}
 	}
@@ -242,35 +196,24 @@ func (s Strategy) proceedWithAttributes(clientContext *Context) bool {
 	return true
 }
 
-// matchType checks the given value against the given slice of options with the attribute's conditional logic:
-func (sa *StrategyAttribute) matchType(options []interface{}, value interface{}) (bool, error) {
-
-	// Handle the different conditionals available to us:
-	logger.Tracef("Looking for %v within %v", value, options)
+// matches applies the attribute's matcher, for its type, to one supplied value (an unknown type never matches):
+func (sa *StrategyAttribute) matches(value interface{}) bool {
+	var matched bool
 	switch sa.Type {
-
 	case strategies.TypeBoolean:
-		return strategies.Boolean(sa.Conditional, options, value)
-
+		matched, _ = strategies.Boolean(sa.Conditional, sa.Values, value)
 	case strategies.TypeDate:
-		return strategies.Date(sa.Conditional, options, value)
-
+		matched, _ = strategies.Date(sa.Conditional, sa.Values, value)
 	case strategies.TypeDateTime:
-		return strategies.DateTime(sa.Conditional, options, value)
-
+		matched, _ = strategies.DateTime(sa.Conditional, sa.Values, value)
 	case strategies.TypeIPAddress:
-		return strategies.IPAddress(sa.Conditional, options, value)
-
+		matched, _ = strategies.IPAddress(sa.Conditional, sa.Values, value)
 	case strategies.TypeNumber:
-		return strategies.Number(sa.Conditional, options, value)
-
+		matched, _ = strategies.Number(sa.Conditional, sa.Values, value)
 	case strategies.TypeSemanticVersion:
-		return strategies.SemanticVersion(sa.Conditional, options, value)
-
+		matched, _ = strategies.SemanticVersion(sa.Conditional, sa.Values, value)
 	case strategies.TypeString:
-		return strategies.String(sa.Conditional, options, value)
+		matched, _ = strategies.String(sa.Conditional, sa.Values, value)
 	}
-
-	// We didn't find it:
-	return false, nil
+	return matched
 }

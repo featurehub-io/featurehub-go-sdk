@@ -3,7 +3,9 @@ package core
 import (
 	"bytes"
 	"context"
+	goerrors "errors"
 	"fmt"
+	"github.com/featurehub-io/featurehub-go-sdk/internal/limits"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,40 +14,11 @@ import (
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/interfaces"
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/usage"
+	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// chanPlugin is a test Plugin that sends received events to a channel.
-type chanPlugin struct {
-	ch chan usage.UsageEvent
-}
-
-func newChanPlugin() *chanPlugin {
-	return &chanPlugin{ch: make(chan usage.UsageEvent, 1)}
-}
-
-func (p *chanPlugin) DefaultPluginAttributes() usage.ContextRecord { return nil }
-func (p *chanPlugin) CanSendAsync() bool                           { return true }
-func (p *chanPlugin) Close()                                       {}
-func (p *chanPlugin) Send(ctx context.Context, event usage.UsageEvent) context.Context {
-	p.ch <- event
-	return ctx
-}
-
-// waitForEvent blocks until the plugin receives an event or the timeout elapses.
-func (p *chanPlugin) waitForEvent(t *testing.T, timeout time.Duration) usage.UsageEvent {
-	t.Helper()
-	select {
-	case event := <-p.ch:
-		return event
-	case <-time.After(timeout):
-		t.Fatal("timed out waiting for usage event")
-		return nil
-	}
-}
 
 func TestConfig(t *testing.T) {
 
@@ -67,23 +40,10 @@ func TestConfig(t *testing.T) {
 
 	assert.NoError(t, newConfig.SetRepository(repo))
 
-	// Try to connect (it will of course fail):
-	_, err := newConfig.Connect()
-	assert.Error(t, err)
-
-	// Get a context, check that it inherited the correct attributes:
-	newContext := newConfig.NewContext().(*ClientWithContext)
-	assert.Equal(t, newConfig.currentRepository(), newContext.repository)
-	assert.NotNil(t, newContext.Custom)
-
-	// Now try WithContext:
-	customContext := &models.Context{
-		Userkey: "customContextKey",
-	}
-
-	withContext := newConfig.WithContext(customContext).(*ClientWithContext)
-	assert.Equal(t, newConfig.currentRepository(), withContext.repository)
-	assert.Equal(t, "customContextKey", withContext.Userkey)
+	// Initialising fails, as the edge provider can't make a client:
+	assert.Error(t, newConfig.Init(openfeature.EvaluationContext{}))
+	assert.Equal(t, ProviderName, newConfig.Metadata().Name)
+	assert.Nil(t, newConfig.Hooks())
 }
 
 func TestEnvironmentIDThreePart(t *testing.T) {
@@ -114,41 +74,14 @@ func TestClientEvaluated(t *testing.T) {
 	assert.True(t, config.ClientEvaluated())
 }
 
-func TestRegisterUsagePluginReceivesEvents(t *testing.T) {
-	config := NewConfig("http://localhost", "default/env/key", nil)
-	plugin := newChanPlugin()
-
-	config.RegisterUsagePlugin(plugin)
-
-	event := simpleEvent("user-1")
-	config.currentRepository().EmitUsageEvent(context.TODO(), event)
-
-	received := plugin.waitForEvent(t, time.Second)
-	require.NotNil(t, received)
-	assert.Equal(t, "user-1", received.UserKey())
-}
-
-func TestRegisterMultipleUsagePluginsAllReceiveEvents(t *testing.T) {
-	config := NewConfig("http://localhost", "default/env/key", nil)
-	p1, p2 := newChanPlugin(), newChanPlugin()
-
-	config.RegisterUsagePlugin(p1)
-	config.RegisterUsagePlugin(p2)
-
-	config.currentRepository().EmitUsageEvent(context.TODO(), simpleEvent("user-2"))
-
-	assert.Equal(t, "user-2", p1.waitForEvent(t, time.Second).UserKey())
-	assert.Equal(t, "user-2", p2.waitForEvent(t, time.Second).UserKey())
-}
-
 // mockEdgeClient records Poll and ContextChange calls.
 type mockEdgeClient struct {
-	pollCalls         atomic.Int32 // Poll is called from the usage plugin's goroutine
+	pollCalls         atomic.Int32 // Poll is called from the passive poll's goroutine
 	connectCalls      int
 	contextChangeArgs []string
 	stopped           bool
-	closed            bool
-	onConnect         func() // called from Connect, e.g. to run the fatal error handler as a rejected poll would
+	closed            atomic.Bool // Close runs while connect reads Stopped, as with the real clients
+	onConnect         func()      // called from Connect, e.g. to run the fatal error handler as a rejected poll would
 }
 
 func (m *mockEdgeClient) Connect() {
@@ -161,13 +94,13 @@ func (m *mockEdgeClient) Poll() error { m.pollCalls.Add(1); return nil }
 func (m *mockEdgeClient) ContextChange(h string) {
 	m.contextChangeArgs = append(m.contextChangeArgs, h)
 }
-func (m *mockEdgeClient) Close()        { m.closed = true }
-func (m *mockEdgeClient) Stopped() bool { return m.stopped || m.closed }
+func (m *mockEdgeClient) Close()        { m.closed.Store(true) }
+func (m *mockEdgeClient) Stopped() bool { return m.stopped || m.closed.Load() }
 func (m *mockEdgeClient) StopReason() error {
 	if m.stopped {
 		return errors.NewErrFromAPI("stopped by the test")
 	}
-	if m.closed {
+	if m.closed.Load() {
 		return errors.ErrClientClosed
 	}
 	return nil
@@ -185,146 +118,174 @@ func newErrorEdgeProvider(err error) EdgeProviderFunc {
 	}
 }
 
-func TestPassiveRestPluginCallsPollOnUsageEvent(t *testing.T) {
+// passiveConfig returns a config of the given edge type, with a mock edge client and a known feature:
+func passiveConfig(t *testing.T, setEdgeType func(*Config)) (*Config, *mockEdgeClient) {
+	t.Helper()
 	config := NewConfig("http://localhost", "default/env/key", nil)
-	config.PassiveRest(time.Minute)
-	config.repo()
-
+	setEdgeType(config)
+	config.repo().ProcessFeatures([]*models.FeatureState{
+		{ID: "id-kwong-pastry", Key: "kwong-pastry", Type: models.TypeBoolean, Value: true, Version: 1},
+	})
 	mockClient := &mockEdgeClient{}
 	config.client = mockClient
+	return config, mockClient
+}
 
-	config.currentRepository().EmitUsageEvent(context.TODO(), simpleEvent("user-1"))
+func TestPassiveRestPollsOnEvaluation(t *testing.T) {
+	config, mockClient := passiveConfig(t, func(c *Config) { c.PassiveRest(time.Minute) })
 
-	// dispatch is async — wait briefly for the goroutine to complete
+	assert.True(t, config.BooleanEvaluation(context.Background(), "kwong-pastry", false, nil).Value)
+
+	// the poll runs on its own goroutine
 	assert.Eventually(t, func() bool { return mockClient.pollCalls.Load() == 1 }, time.Second, time.Millisecond)
 }
 
-func TestPassiveRestPluginDoesNotPollWhenClientIsNil(t *testing.T) {
-	config := NewConfig("http://localhost", "default/env/key", nil)
-	config.PassiveRest(time.Minute)
-	config.repo()
-	// client remains nil
+func TestPassiveRestDoesNotPollWhenClientIsNil(t *testing.T) {
+	config, _ := passiveConfig(t, func(c *Config) { c.PassiveRest(time.Minute) })
+	config.client = nil
 
 	assert.NotPanics(t, func() {
-		config.currentRepository().EmitUsageEvent(context.TODO(), simpleEvent("user-1"))
+		config.BooleanEvaluation(context.Background(), "kwong-pastry", false, nil)
 	})
 }
 
-func TestPassiveRestPluginDoesNotPollForActiveRest(t *testing.T) {
-	config := NewConfig("http://localhost", "default/env/key", nil)
-	config.ActiveRest(time.Minute)
-	config.repo()
+func TestPassiveRestDoesNotPollForUnknownFeature(t *testing.T) {
+	config, mockClient := passiveConfig(t, func(c *Config) { c.PassiveRest(time.Minute) })
 
-	mockClient := &mockEdgeClient{}
-	config.client = mockClient
+	config.BooleanEvaluation(context.Background(), "ormkorn", false, nil)
 
-	config.currentRepository().EmitUsageEvent(context.TODO(), simpleEvent("user-1"))
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, int32(0), mockClient.pollCalls.Load())
+}
+
+func TestEvaluationDoesNotPollForActiveRest(t *testing.T) {
+	config, mockClient := passiveConfig(t, func(c *Config) { c.ActiveRest(time.Minute) })
+
+	config.BooleanEvaluation(context.Background(), "kwong-pastry", false, nil)
 
 	// Give the goroutine time to run if it were going to
 	time.Sleep(50 * time.Millisecond)
 	assert.Equal(t, int32(0), mockClient.pollCalls.Load())
 }
 
-func TestPassiveRestPluginDoesNotPollForStreaming(t *testing.T) {
-	config := NewConfig("http://localhost", "default/env/key", nil)
-	config.Streaming()
-	config.repo()
+func TestEvaluationDoesNotPollForStreaming(t *testing.T) {
+	config, mockClient := passiveConfig(t, func(c *Config) { c.Streaming() })
 
-	mockClient := &mockEdgeClient{}
-	config.client = mockClient
-
-	config.currentRepository().EmitUsageEvent(context.TODO(), simpleEvent("user-1"))
+	config.BooleanEvaluation(context.Background(), "kwong-pastry", false, nil)
 
 	time.Sleep(50 * time.Millisecond)
 	assert.Equal(t, int32(0), mockClient.pollCalls.Load())
 }
 
-// --- Close ---
+func TestRepositoryReadDoesNotPoll(t *testing.T) {
+	config, mockClient := passiveConfig(t, func(c *Config) { c.PassiveRest(time.Minute) })
 
-func TestCloseCallsClientCloseAndNilsReference(t *testing.T) {
+	getBoolean(config.repo(), "kwong-pastry") //nolint:errcheck
+
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, int32(0), mockClient.pollCalls.Load())
+}
+
+// --- Shutdown ---
+
+func TestShutdownClosesTheClientAndNilsReference(t *testing.T) {
 	mockClient := &mockEdgeClient{}
 	config := &Config{client: mockClient}
 
-	config.Close()
+	config.Shutdown()
 
 	assert.Nil(t, config.client)
 }
 
-func TestCloseIsNoopWhenClientIsNil(t *testing.T) {
+func TestShutdownIsNoopWhenClientIsNil(t *testing.T) {
 	config := &Config{}
-	assert.NotPanics(t, func() { config.Close() })
+	assert.NotPanics(t, func() { config.Shutdown() })
 	assert.Nil(t, config.client)
 }
 
-func TestCloseIsIdempotent(t *testing.T) {
+func TestShutdownIsIdempotent(t *testing.T) {
 	mockClient := &mockEdgeClient{}
 	config := &Config{client: mockClient}
 
-	config.Close()
-	assert.NotPanics(t, func() { config.Close() })
+	config.Shutdown()
+	assert.NotPanics(t, func() { config.Shutdown() })
 	assert.Nil(t, config.client)
 }
 
-// --- Build ---
+// --- Init ---
 
-func TestBuildClientEvaluatedReturnsWithoutConnecting(t *testing.T) {
+// readyFeatures is what newReadyMockEdgeProvider's clients send when they connect:
+var readyFeatures = []*models.FeatureState{{ID: "id-ling", Key: "ling", Type: models.TypeBoolean, Value: true, Version: 1}}
+
+// newReadyMockEdgeProvider returns client, which sends readyFeatures when it connects (so Init returns):
+func newReadyMockEdgeProvider(client *mockEdgeClient) EdgeProviderFunc {
+	return func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+		client.onConnect = func() { repository.ProcessFeatures(readyFeatures) }
+		return client, nil
+	}
+}
+
+// isFatal reports whether err is a PROVIDER_FATAL Init error:
+func isFatal(err error) bool {
+	var initErr *openfeature.ProviderInitError
+	return goerrors.As(err, &initErr) && initErr.ErrorCode == openfeature.ProviderFatalCode
+}
+
+func TestInitClientEvaluatedConnectsWithoutAHeader(t *testing.T) {
 	mockClient := &mockEdgeClient{}
-	config := NewConfig("http://fh.example.com", "default/env/key*", newMockEdgeProvider(mockClient))
+	config := NewConfig("http://fh.example.com", "default/env/key*", newReadyMockEdgeProvider(mockClient))
 
-	ctx := &models.Context{Userkey: "alice"}
-	result, err := config.Build(ctx)
+	require.NoError(t, config.Init(openfeature.NewEvaluationContext("alice", nil)))
 
-	require.NoError(t, err)
-	assert.Same(t, config, result.(*Config))
-	assert.Nil(t, config.client, "client should not be created for client-evaluated keys")
+	assert.Equal(t, 1, mockClient.connectCalls)
 	assert.Empty(t, mockClient.contextChangeArgs)
 }
 
-func TestBuildServerEvaluatedNoClientConnectsAndSendsHeader(t *testing.T) {
+func TestInitServerEvaluatedConnectsAndSendsTheEvaluationContext(t *testing.T) {
 	mockClient := &mockEdgeClient{}
-	config := NewConfig("http://fh.example.com", "default/env/key", newMockEdgeProvider(mockClient))
+	config := NewConfig("http://fh.example.com", "default/env/key", newReadyMockEdgeProvider(mockClient)).ActiveRest(0)
 
-	ctx := &models.Context{Userkey: "bob", Country: models.ContextCountryAustralia}
-	result, err := config.Build(ctx)
+	require.NoError(t, config.Init(openfeature.NewEvaluationContext("bob", map[string]any{"country": "australia"})))
 
-	require.NoError(t, err)
-	assert.Same(t, config, result.(*Config))
 	assert.Equal(t, 1, mockClient.connectCalls)
 	require.Len(t, mockClient.contextChangeArgs, 1)
-	assert.Equal(t, ctx.GenerateHeader(), mockClient.contextChangeArgs[0])
+	assert.Equal(t, (&models.Context{Userkey: "bob", Country: models.ContextCountryAustralia}).GenerateHeader(), mockClient.contextChangeArgs[0])
 }
 
-func TestBuildServerEvaluatedExistingClientCallsContextChange(t *testing.T) {
+func TestInitServerEvaluatedWithExistingClientOnlySendsTheContext(t *testing.T) {
 	mockClient := &mockEdgeClient{}
-	config := NewConfig("http://fh.example.com", "default/env/key", newMockEdgeProvider(mockClient))
+	config := NewConfig("http://fh.example.com", "default/env/key", newMockEdgeProvider(mockClient)).ActiveRest(0)
 	config.client = mockClient // already connected
+	config.repo().ProcessFeatures(readyFeatures)
 
-	ctx := &models.Context{Userkey: "carol", Device: models.ContextDeviceDesktop}
-	result, err := config.Build(ctx)
+	require.NoError(t, config.Init(openfeature.NewEvaluationContext("carol", map[string]any{"device": "desktop"})))
 
-	require.NoError(t, err)
-	assert.Same(t, config, result.(*Config))
 	assert.Equal(t, 0, mockClient.connectCalls, "Connect should not be called again when client already exists")
 	require.Len(t, mockClient.contextChangeArgs, 1)
-	assert.Equal(t, ctx.GenerateHeader(), mockClient.contextChangeArgs[0])
+	assert.Equal(t, (&models.Context{Userkey: "carol", Device: models.ContextDeviceDesktop}).GenerateHeader(), mockClient.contextChangeArgs[0])
 }
 
-func TestBuildServerEvaluatedConnectErrorPropagates(t *testing.T) {
+func TestInitEdgeProviderErrorIsFatal(t *testing.T) {
 	providerErr := errors.NewErrBadConfig("edge provider failed")
-	config := NewConfig("http://fh.example.com", "default/env/key", newErrorEdgeProvider(providerErr))
+	config := NewConfig("http://fh.example.com", "default/env/key", newErrorEdgeProvider(providerErr)).ActiveRest(0)
 
-	ctx := &models.Context{Userkey: "dave"}
-	_, err := config.Build(ctx)
+	err := config.Init(openfeature.EvaluationContext{})
 
-	assert.Error(t, err)
+	assert.True(t, isFatal(err))
+	assert.ErrorIs(t, err, providerErr, "the cause can be unwrapped")
 	assert.Nil(t, config.client)
 }
 
-func TestBuildHeaderMatchesGenerateHeader(t *testing.T) {
+func TestInitHeaderHasEveryAttribute(t *testing.T) {
 	mockClient := &mockEdgeClient{}
-	config := NewConfig("http://fh.example.com", "default/env/key", newMockEdgeProvider(mockClient))
+	config := NewConfig("http://fh.example.com", "default/env/key", newReadyMockEdgeProvider(mockClient)).ActiveRest(0)
 
-	ctx := &models.Context{
+	require.NoError(t, config.Init(openfeature.NewEvaluationContext("eve", map[string]any{
+		"session": "s42", "device": "mobile", "platform": "ios", "country": "thailand", "version": "3.0.0", "plan": "enterprise",
+	})))
+
+	require.Len(t, mockClient.contextChangeArgs, 1)
+	assert.Equal(t, (&models.Context{
 		Userkey:  "eve",
 		Session:  "s42",
 		Device:   models.ContextDeviceMobile,
@@ -332,42 +293,45 @@ func TestBuildHeaderMatchesGenerateHeader(t *testing.T) {
 		Country:  models.ContextCountryThailand,
 		Version:  "3.0.0",
 		Custom:   map[string]interface{}{"plan": "enterprise"},
-	}
-	_, err := config.Build(ctx)
-
-	require.NoError(t, err)
-	require.Len(t, mockClient.contextChangeArgs, 1)
-	assert.Equal(t, ctx.GenerateHeader(), mockClient.contextChangeArgs[0])
+	}).GenerateHeader(), mockClient.contextChangeArgs[0])
 }
 
-func TestBuildCalledTwiceWithExistingClientSendsEachHeader(t *testing.T) {
+func TestInitCalledTwiceSendsEachContext(t *testing.T) {
 	mockClient := &mockEdgeClient{}
-	config := NewConfig("http://fh.example.com", "default/env/key", newMockEdgeProvider(mockClient))
-	config.client = mockClient
+	config := NewConfig("http://fh.example.com", "default/env/key", newReadyMockEdgeProvider(mockClient)).ActiveRest(0)
 
-	ctx1 := &models.Context{Userkey: "frank"}
-	ctx2 := &models.Context{Userkey: "grace"}
-	_, err := config.Build(ctx1)
-	require.NoError(t, err)
-	_, err = config.Build(ctx2)
-	require.NoError(t, err)
+	require.NoError(t, config.Init(openfeature.NewEvaluationContext("frank", nil)))
+	require.NoError(t, config.Init(openfeature.NewEvaluationContext("grace", nil)))
 
-	require.Len(t, mockClient.contextChangeArgs, 2)
-	assert.Equal(t, ctx1.GenerateHeader(), mockClient.contextChangeArgs[0])
-	assert.Equal(t, ctx2.GenerateHeader(), mockClient.contextChangeArgs[1])
+	assert.Equal(t, 1, mockClient.connectCalls)
+	assert.Equal(t, []string{"userkey=frank", "userkey=grace"}, mockClient.contextChangeArgs)
 }
 
 func TestPollingFeaturesURLSingleKey(t *testing.T) {
 	config := &Config{ServerAddress: "http://fh.example.com", SDKKey: "default/env-1/key-1"}
-	assert.Equal(t, "http://fh.example.com/features?apiKey=default/env-1/key-1", config.PollingFeaturesURL())
+	assert.Equal(t, "http://fh.example.com/features?apiKey=default%2Fenv-1%2Fkey-1", config.PollingFeaturesURL(), "encoded as encodeURIComponent does")
 }
 
 func TestPollingFeaturesURLWithAdditionalKeys(t *testing.T) {
 	config := &Config{ServerAddress: "http://fh.example.com", SDKKey: "default/env-1/key-1"}
 	config.WithSDKKey("default/env-2/key-2").WithSDKKey("default/env-3/key-3")
 	assert.Equal(t,
-		"http://fh.example.com/features?apiKey=default/env-1/key-1&apiKey=default/env-2/key-2&apiKey=default/env-3/key-3",
+		"http://fh.example.com/features?apiKey=default%2Fenv-1%2Fkey-1&apiKey=default%2Fenv-2%2Fkey-2&apiKey=default%2Fenv-3%2Fkey-3",
 		config.PollingFeaturesURL())
+}
+
+// The protocol's query-parameter-order check: a host's own query string comes first, without the SDK's own
+// parameters, which follow in their order.
+func TestEdgeURLsKeepTheHostQueryFirst(t *testing.T) {
+	config := &Config{ServerAddress: "http://kwong-pastry.example/edge/?tenant=isaan&sdk_version=9&contextSha=x", SDKKey: "default/ling/orm*kornaphat"}
+	config.WithSDKKey("default/omu/co")
+	assert.Equal(t, "http://kwong-pastry.example/edge/features?tenant=isaan&apiKey=default%2Fling%2Form*kornaphat&apiKey=default%2Fomu%2Fco", config.PollingFeaturesURL())
+	assert.Equal(t, "http://kwong-pastry.example/edge/features/default/ling/orm*kornaphat?tenant=isaan&contextSha=0&sdk_version=2", config.FeaturesURL())
+}
+
+func TestStreamingURLSendsContextShaThenSDKVersion(t *testing.T) {
+	config := &Config{ServerAddress: "http://chago.example", SDKKey: "ling/orm*always-wonder"}
+	assert.Equal(t, "http://chago.example/features/ling/orm*always-wonder?contextSha=0&sdk_version=2", config.FeaturesURL())
 }
 
 func TestWithSDKKeyIsFluentAndAccumulates(t *testing.T) {
@@ -399,7 +363,7 @@ func TestConfigValidation(t *testing.T) {
 
 	// Check that we can build the correct Features URL:
 	featuresURL := config.FeaturesURL()
-	assert.Equal(t, "http://streams.test:8086/features/default/environment-id/my-secret-api-key", featuresURL)
+	assert.Equal(t, "http://streams.test:8086/features/default/environment-id/my-secret-api-key?contextSha=0&sdk_version=2", featuresURL)
 
 	// Now try a valid config:
 	assert.NoError(t, config.Validate())
@@ -414,19 +378,19 @@ func newClosedConfig(t *testing.T) *Config {
 	})
 	cfg := NewConfig("http://server", "env/key*", ep)
 	cfg.SetRepository(NewClientFeatureHubRepository(cfg.Logger))
-	cfg.Close()
+	cfg.Shutdown()
 	return cfg
 }
 
 func TestClosedConfigIsClosedTrue(t *testing.T) {
 	cfg := newClosedConfig(t)
-	assert.True(t, cfg.IsClosed())
+	assert.True(t, cfg.closed.Load())
 }
 
 func TestClosedConfigCloseIsIdempotent(t *testing.T) {
 	cfg := newClosedConfig(t)
-	assert.NotPanics(t, func() { cfg.Close() })
-	assert.True(t, cfg.IsClosed())
+	assert.NotPanics(t, func() { cfg.Shutdown() })
+	assert.True(t, cfg.closed.Load())
 }
 
 func TestClosedConfigNilsInternalReferences(t *testing.T) {
@@ -436,44 +400,19 @@ func TestClosedConfigNilsInternalReferences(t *testing.T) {
 	assert.Nil(t, cfg.client)
 }
 
-func TestClosedConfigIsReadyFalse(t *testing.T) {
+func TestClosedConfigInitIsFatal(t *testing.T) {
 	cfg := newClosedConfig(t)
-	assert.False(t, cfg.IsReady())
+	err := cfg.Init(openfeature.EvaluationContext{})
+	assert.True(t, isFatal(err))
+	var closed *errors.ErrConfigClosed
+	assert.ErrorAs(t, err, &closed)
 }
 
-func TestClosedConfigReadinessListenerIsNoop(t *testing.T) {
+func TestClosedConfigEmitsNoEvents(t *testing.T) {
 	cfg := newClosedConfig(t)
-	called := false
-	assert.NotPanics(t, func() {
-		cfg.ReadinessListener(context.Background(), func(_ context.Context) { called = true })
-	})
-	assert.False(t, called)
-}
-
-func TestClosedConfigConnectReturnsError(t *testing.T) {
-	cfg := newClosedConfig(t)
-	result, err := cfg.Connect()
-	assert.Nil(t, result)
-	require.Error(t, err)
-	assert.IsType(t, &errors.ErrConfigClosed{}, err)
-}
-
-func TestClosedConfigBuildReturnsError(t *testing.T) {
-	cfg := newClosedConfig(t)
-	result, err := cfg.Build(&models.Context{})
-	assert.Nil(t, result)
-	require.Error(t, err)
-	assert.IsType(t, &errors.ErrConfigClosed{}, err)
-}
-
-func TestClosedConfigNewContextReturnsNil(t *testing.T) {
-	cfg := newClosedConfig(t)
-	assert.Nil(t, cfg.NewContext())
-}
-
-func TestClosedConfigWithContextReturnsNil(t *testing.T) {
-	cfg := newClosedConfig(t)
-	assert.Nil(t, cfg.WithContext(&models.Context{}))
+	cfg.ReportStopped(errors.NewErrFromAPI("bad"), "stopping", nil)
+	cfg.featuresChanged([]string{"ling"})
+	assert.Empty(t, cfg.events)
 }
 
 func TestClosedConfigAddValueInterceptorIsNoop(t *testing.T) {
@@ -485,62 +424,53 @@ func TestClosedConfigAddValueInterceptorIsNoop(t *testing.T) {
 	})
 }
 
-func TestClosedConfigRegisterUsagePluginReturnsNil(t *testing.T) {
-	cfg := newClosedConfig(t)
-	plugin := newChanPlugin()
-	result := cfg.RegisterUsagePlugin(plugin)
-	assert.Nil(t, result)
-}
-
 func TestOpenConfigIsClosedFalse(t *testing.T) {
 	ep := EdgeProviderFunc(func(_ *Config, _ interfaces.InternalRepository) (interfaces.EdgeClient, error) {
 		return nil, errors.NewErrBadConfig("not needed")
 	})
 	cfg := NewConfig("http://server", "env/key*", ep)
-	assert.False(t, cfg.IsClosed())
+	assert.False(t, cfg.closed.Load())
 }
 
-func TestConnectReusesExistingEdgeClient(t *testing.T) {
+func TestInitReusesExistingEdgeClient(t *testing.T) {
 	var clients []*mockEdgeClient
 	providerCalls := 0
-	config := NewConfig("http://localhost", "default/env/key", func(_ *Config, _ interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+	config := NewConfig("http://localhost", "default/env/*key", func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
 		providerCalls++
+		repository.ProcessFeatures(readyFeatures)
 		clients = append(clients, &mockEdgeClient{})
 		return clients[len(clients)-1], nil
 	})
 
-	_, err := config.Connect()
-	require.NoError(t, err)
-	_, err = config.Connect()
-	require.NoError(t, err)
+	require.NoError(t, config.Init(openfeature.EvaluationContext{}))
+	require.NoError(t, config.Init(openfeature.EvaluationContext{}))
 
 	// the existing client is kept, and not connected a second time
 	assert.Equal(t, 1, providerCalls)
 	assert.Equal(t, 1, clients[0].connectCalls)
 
-	// changing the edge type discards the client, so the next Connect makes a new one
+	// changing the edge type discards the client, so the next Init makes a new one
 	config.Streaming()
-	_, err = config.Connect()
-	require.NoError(t, err)
+	require.NoError(t, config.Init(openfeature.EvaluationContext{}))
 	assert.Equal(t, 2, providerCalls)
-	assert.True(t, clients[0].closed, "the discarded client is closed")
+	assert.True(t, clients[0].closed.Load(), "the discarded client is closed")
 }
 
-func TestConnectWithStoppedEdgeClientReturnsError(t *testing.T) {
+func TestInitWithStoppedEdgeClientIsFatal(t *testing.T) {
 	mockClient := &mockEdgeClient{}
 	providerCalls := 0
-	config := NewConfig("http://localhost", "default/env/key", func(_ *Config, _ interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+	config := NewConfig("http://localhost", "default/env/key", func(c *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
 		providerCalls++
-		return mockClient, nil
-	})
+		return newReadyMockEdgeProvider(mockClient)(c, repository)
+	}).ActiveRest(0)
 
-	_, err := config.Connect()
-	require.NoError(t, err)
+	require.NoError(t, config.Init(openfeature.EvaluationContext{}))
 
 	// e.g. the server sent edge.stale
 	mockClient.stopped = true
 
-	_, err = config.Connect()
+	err := config.Init(openfeature.EvaluationContext{})
+	assert.True(t, isFatal(err))
 	var stoppedErr *errors.ErrEdgeStopped
 	assert.ErrorAs(t, err, &stoppedErr)
 	assert.Contains(t, err.Error(), "stopped by the test", "the error says why the client stopped")
@@ -548,127 +478,109 @@ func TestConnectWithStoppedEdgeClientReturnsError(t *testing.T) {
 	assert.ErrorAs(t, err, &apiErr, "the cause can be unwrapped")
 	assert.Equal(t, 1, providerCalls, "a stopped client is not replaced")
 	assert.Equal(t, 1, mockClient.connectCalls, "a stopped client is not connected again")
+	assert.Len(t, mockClient.contextChangeArgs, 1, "a stopped client is not sent the new context")
 }
 
-func TestConnectReturnsErrorWhenClientStopsStraightAway(t *testing.T) {
+func TestInitIsFatalWhenClientStopsStraightAway(t *testing.T) {
 	// e.g. the server rejected the SDK key on the first request
 	mockClient := &mockEdgeClient{stopped: true}
-	config := NewConfig("http://localhost", "default/env/key", newMockEdgeProvider(mockClient))
+	config := NewConfig("http://localhost", "default/env/key", newMockEdgeProvider(mockClient)).ActiveRest(0)
 
-	_, err := config.Connect()
-	var stoppedErr *errors.ErrEdgeStopped
-	assert.ErrorAs(t, err, &stoppedErr)
+	err := config.Init(openfeature.EvaluationContext{})
+	assert.True(t, isFatal(err))
 	assert.Equal(t, 0, mockClient.connectCalls, "a client that is already stopped is not connected")
 }
 
-func TestBuildWithStoppedEdgeClientReturnsError(t *testing.T) {
-	mockClient := &mockEdgeClient{}
-	config := NewConfig("http://localhost", "default/env/key", newMockEdgeProvider(mockClient))
-
-	_, err := config.Build(&models.Context{Userkey: "fred"})
-	require.NoError(t, err)
-	_, err = config.Build(&models.Context{Userkey: "mary"})
-	require.NoError(t, err)
-	assert.Equal(t, 1, mockClient.connectCalls)
-	assert.Len(t, mockClient.contextChangeArgs, 2)
-
-	mockClient.stopped = true
-	_, err = config.Build(&models.Context{Userkey: "sue"})
-	var stoppedErr *errors.ErrEdgeStopped
-	assert.ErrorAs(t, err, &stoppedErr)
-	assert.Len(t, mockClient.contextChangeArgs, 2, "a stopped client is not sent the new context")
-}
-
-func TestReportFatalErrorCallsHandlerOrLogs(t *testing.T) {
+func TestReportStoppedBeforeTheFirstFeaturesIsFatal(t *testing.T) {
 	config := NewConfig("http://localhost", "default/env/key", nil)
 	logs := new(bytes.Buffer)
 	config.Logger.SetOutput(logs)
 	exited := false
 	config.Logger.ExitFunc = func(int) { exited = true }
 
-	config.ReportFatalError(errors.NewErrFromAPI("bad"), "stopping", nil)
-	assert.Contains(t, logs.String(), "stopping", "without a handler the error is logged")
-	assert.False(t, exited, "the SDK never exits the process")
+	config.ReportStopped(errors.NewErrFromAPI("bad"), "stopping", map[string]interface{}{"status": 401})
 
-	messages := make(chan string, 1)
-	config.WithFatalErrorHandler(func(err error, message string, details map[string]interface{}) {
-		messages <- message
-	})
-	logs.Reset()
-	config.ReportFatalError(errors.NewErrFromAPI("bad"), "stopping again", nil)
+	assert.Contains(t, logs.String(), "stopping")
+	assert.False(t, exited, "the SDK never exits the process")
 	select {
-	case message := <-messages:
-		assert.Equal(t, "stopping again", message)
-	case <-time.After(2 * time.Second):
-		t.Fatal("the handler was not called")
+	case event := <-config.EventChannel():
+		assert.Equal(t, openfeature.ProviderError, event.EventType)
+		assert.Equal(t, openfeature.ProviderFatalCode, event.ErrorCode)
+		assert.Equal(t, ProviderName, event.ProviderName)
+		assert.Equal(t, "stopping", event.Message)
+		assert.Equal(t, 401, event.EventMetadata["status"])
+		assert.Contains(t, event.EventMetadata["error"], "bad")
+	default:
+		t.Fatal("no event was emitted")
 	}
-	assert.Empty(t, logs.String(), "the handler decides what to log")
 }
 
-func TestConfigClosedDuringConnectReturnsConfigClosed(t *testing.T) {
-	// e.g. a fatal error handler (on its own goroutine) closes the config while Connect waits for data
+func TestReportStoppedAfterTheFirstFeaturesIsStale(t *testing.T) {
+	for name, reason := range map[string]error{
+		"rejected":         errors.NewStopReason(errors.ErrKeyRejected, "status 401"),
+		"server error":     errors.NewStopReason(errors.ErrServerError, "failure"),
+		"236 / edge.stale": errors.NewStopReason(errors.ErrServerRequestedStop, "edge.stale"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := NewConfig("http://localhost", "default/env/key*", nil)
+			logs := new(bytes.Buffer)
+			config.Logger.SetOutput(logs)
+			config.repo().ProcessFeatures(readyFeatures)
+
+			config.ReportStopped(reason, "stopping", map[string]interface{}{"status": 236})
+
+			select {
+			case event := <-config.EventChannel():
+				assert.Equal(t, openfeature.ProviderStale, event.EventType)
+				assert.Empty(t, event.ErrorCode)
+				assert.Equal(t, "stopping", event.Message)
+				assert.Equal(t, 236, event.EventMetadata["status"])
+				assert.Equal(t, reason.Error(), event.EventMetadata["error"])
+			default:
+				t.Fatal("no event was emitted")
+			}
+			assert.Contains(t, logs.String(), "will continue to be served")
+			// the features are still served
+			assert.True(t, config.BooleanEvaluation(context.Background(), "ling", false, nil).Value)
+		})
+	}
+}
+
+func TestShutdownDuringConnectMakesInitFatal(t *testing.T) {
+	// e.g. OpenFeature replaces the provider while Connect waits for data
 	mockClient := &mockEdgeClient{}
-	config := NewConfig("http://localhost", "default/env/key", newMockEdgeProvider(mockClient))
-	mockClient.onConnect = func() { config.Close() }
+	config := NewConfig("http://localhost", "default/env/key", newMockEdgeProvider(mockClient)).ActiveRest(0)
+	mockClient.onConnect = func() { config.Shutdown() }
 
-	cfg, err := config.Connect()
+	err := config.Init(openfeature.EvaluationContext{})
 
-	assert.Nil(t, cfg)
+	assert.True(t, isFatal(err))
 	var closedErr *errors.ErrConfigClosed
 	assert.ErrorAs(t, err, &closedErr)
-	assert.True(t, mockClient.closed)
+	assert.True(t, mockClient.closed.Load())
 }
 
-func TestFatalHandlerRunsOffTheConnectGoroutine(t *testing.T) {
-	// e.g. streaming with a rejected key: the client reports while the edge provider makes it, and the handler
-	// connects again. It must not deadlock or recurse, and gets the stopped client's error.
-	var config *Config
-	providerCalls := 0
-	innerErr := make(chan error, 1)
-	config = NewConfig("http://localhost", "default/env/key", func(c *Config, _ interfaces.InternalRepository) (interfaces.EdgeClient, error) {
-		providerCalls++
-		c.ReportFatalError(errors.NewStopReason(errors.ErrKeyRejected, "status 401"), "rejected", nil)
-		return &mockEdgeClient{stopped: true}, nil
-	})
-	config.WithFatalErrorHandler(func(error, string, map[string]interface{}) {
-		_, err := config.Connect()
-		innerErr <- err
-	})
-
-	_, err := config.Connect()
-	var stoppedErr *errors.ErrEdgeStopped
-	assert.ErrorAs(t, err, &stoppedErr)
-
-	select {
-	case err := <-innerErr:
-		assert.ErrorAs(t, err, &stoppedErr, "the handler's connect sees the stopped client")
-	case <-time.After(2 * time.Second):
-		t.Fatal("the handler did not run, or deadlocked")
-	}
-	assert.Equal(t, 1, providerCalls, "no second client is made")
-}
-
-func TestFatalHandlerClosingConfigWhileClientIsMade(t *testing.T) {
-	var config *Config
+func TestFatalErrorReportedWhileTheClientIsMade(t *testing.T) {
+	// e.g. streaming with a rejected key: the client reports while the edge provider makes it, under edgeMu, so
+	// reporting must not block or call back into the config
 	made := &mockEdgeClient{stopped: true}
-	config = NewConfig("http://localhost", "default/env/key", func(c *Config, _ interfaces.InternalRepository) (interfaces.EdgeClient, error) {
-		c.ReportFatalError(errors.NewStopReason(errors.ErrKeyRejected, "status 401"), "rejected", nil)
+	config := NewConfig("http://localhost", "default/env/*key", func(c *Config, _ interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+		c.ReportStopped(errors.NewStopReason(errors.ErrKeyRejected, "status 401"), "rejected", nil)
 		return made, nil
 	})
-	config.WithFatalErrorHandler(func(error, string, map[string]interface{}) { config.Close() })
+	config.Logger.SetOutput(new(bytes.Buffer))
 
-	_, err := config.Connect()
+	err := config.Init(openfeature.EvaluationContext{})
 
-	var stoppedErr *errors.ErrEdgeStopped
-	assert.ErrorAs(t, err, &stoppedErr)
-	assert.Eventually(t, config.IsClosed, 2*time.Second, 10*time.Millisecond)
-	assert.Eventually(t, func() bool { return config.edgeClient() == nil }, 2*time.Second, 10*time.Millisecond)
+	assert.True(t, isFatal(err))
 	assert.Zero(t, made.connectCalls)
+	event := <-config.EventChannel()
+	assert.Equal(t, openfeature.ProviderFatalCode, event.ErrorCode)
 }
 
-func TestConcurrentBuildsAllSendTheirHeader(t *testing.T) {
+func TestConcurrentInitsAllSendTheirContext(t *testing.T) {
 	mockClient := &mockEdgeClient{}
-	config := NewConfig("http://localhost", "default/env/key", newMockEdgeProvider(mockClient))
+	config := NewConfig("http://localhost", "default/env/key", newReadyMockEdgeProvider(mockClient)).ActiveRest(0)
 
 	var wg sync.WaitGroup
 	errs := make(chan error, 20)
@@ -676,8 +588,7 @@ func TestConcurrentBuildsAllSendTheirHeader(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, err := config.Build(&models.Context{Userkey: fmt.Sprintf("user-%d", i)})
-			errs <- err
+			errs <- config.Init(openfeature.NewEvaluationContext(fmt.Sprintf("user-%d", i), nil))
 		}(i)
 	}
 	wg.Wait()
@@ -707,11 +618,13 @@ func TestSetRepositoryCannotReplaceTheRepository(t *testing.T) {
 
 func TestSetRepositoryAfterTheConfigMadeOneIsRefused(t *testing.T) {
 	cfg := NewConfig("http://server", "env/key*", nil)
-	ctx := cfg.NewContext().(*ClientWithContext)
+	cfg.BooleanEvaluation(context.Background(), "ling", false, nil) // makes the repository
+	made := cfg.currentRepository()
+	require.NotNil(t, made)
 
 	var alreadySet *errors.ErrRepositoryAlreadySet
 	assert.ErrorAs(t, cfg.SetRepository(NewClientFeatureHubRepository(cfg.Logger)), &alreadySet)
-	assert.Same(t, ctx.repository, cfg.currentRepository(), "contexts already made keep using the config's repository")
+	assert.Same(t, made, cfg.currentRepository())
 }
 
 func TestSetRepositoryOnClosedConfigIsRefused(t *testing.T) {
@@ -732,8 +645,7 @@ func TestConcurrentFirstUseMakesOneRepository(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			cfg.StartRequest(context.Background())
-			repos <- cfg.NewContext().(*ClientWithContext).featureRepository
+			repos <- cfg.repo()
 		}()
 	}
 	wg.Wait()
@@ -744,11 +656,10 @@ func TestConcurrentFirstUseMakesOneRepository(t *testing.T) {
 	}
 }
 
-func TestRequestsRacingCloseDoNotPanic(t *testing.T) {
+func TestEvaluationsRacingShutdownDoNotPanic(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		cfg := NewConfig("http://server", "env/key*", nil)
 		cfg.Logger.SetOutput(new(bytes.Buffer))
-		cfg.RegisterUsagePlugin(&evaluationPlugin{})
 
 		var wg sync.WaitGroup
 		for j := 0; j < 4; j++ {
@@ -756,79 +667,50 @@ func TestRequestsRacingCloseDoNotPanic(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				assert.NotPanics(t, func() {
-					ctx, fhCtx := NewRequestContext(context.Background(), cfg)
-					if fhCtx != nil {
-						fhCtx.GetBoolean(ctx, "flag") //nolint:errcheck
-					}
+					cfg.BooleanEvaluation(context.Background(), "flag", false, nil)
 				})
 			}()
 		}
-		cfg.Close()
+		cfg.Shutdown()
 		wg.Wait()
 	}
 }
 
-// reentrantPlugin calls back into the config when it is closed, as a plugin flushing on shutdown might:
-type reentrantPlugin struct {
-	evaluationPlugin
-	config *Config
-	order  *[]string
-}
-
-func (p *reentrantPlugin) Close() {
-	p.config.IsReady()
-	p.config.NewContext()
-	p.config.StartRequest(context.Background())
-	p.config.RegisterUsagePlugin(&evaluationPlugin{})
-	*p.order = append(*p.order, "plugin")
-}
-
-func TestPluginCloseCanCallBackIntoTheConfig(t *testing.T) {
+func TestInterceptorCloseCanCallBackIntoTheConfig(t *testing.T) {
 	cfg := NewConfig("http://server", "env/key*", nil)
-	var order []string
-	cfg.RegisterUsagePlugin(&reentrantPlugin{config: cfg, order: &order})
+	closed := false
 	cfg.AddValueInterceptor(interfaces.FeatureValueInterceptor{
 		Intercept: func(context.Context, string, interfaces.FeatureRepository, *models.FeatureState) (interface{}, bool) {
 			return nil, false
 		},
-		Close: func() { order = append(order, "interceptor") },
+		Close: func() {
+			cfg.BooleanEvaluation(context.Background(), "ling", false, nil)
+			cfg.AddValueInterceptor(interfaces.NewInterceptor(func(context.Context, string, interfaces.FeatureRepository, *models.FeatureState) (interface{}, bool) {
+				return nil, false
+			}))
+			closed = true
+		},
 	})
 
 	done := make(chan struct{})
 	go func() {
-		cfg.Close()
+		cfg.Shutdown()
 		close(done)
 	}()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("Close deadlocked on a plugin calling back into the config")
+		t.Fatal("Shutdown deadlocked on an interceptor calling back into the config")
 	}
-	assert.Equal(t, []string{"plugin", "interceptor"}, order, "plugins are closed before the interceptors")
+	assert.True(t, closed)
 }
 
-func TestRegisterUsagePluginAfterAdapterClosedClosesThePlugin(t *testing.T) {
-	cfg := NewConfig("http://server", "env/key*", nil)
-	_, adapter := cfg.repo()
-	adapter.Close() // as a Close running at the same time would, between repo() and RegisterPlugin
-
-	plugin := &closeRecordingPlugin{}
-	assert.Nil(t, cfg.RegisterUsagePlugin(plugin))
-	assert.True(t, plugin.closed)
-}
-
-type closeRecordingPlugin struct {
-	evaluationPlugin
-	closed bool
-}
-
-func (p *closeRecordingPlugin) Close() { p.closed = true }
-
-func TestEdgeTypeCanChangeWhilePluginsRead(t *testing.T) {
+func TestEdgeTypeCanChangeWhileEvaluating(t *testing.T) {
 	cfg := NewConfig("http://server", "env/key*", nil)
 	cfg.Logger.SetOutput(new(bytes.Buffer))
-	repository, _ := cfg.repo()
-
+	cfg.repo().ProcessFeatures([]*models.FeatureState{
+		{ID: "id-always-wonder", Key: "always-wonder", Type: models.TypeBoolean, Value: true, Version: 1},
+	})
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -839,7 +721,7 @@ func TestEdgeTypeCanChangeWhilePluginsRead(t *testing.T) {
 		}
 	}()
 	for i := 0; i < 50; i++ {
-		repository.EmitUsageEvent(context.Background(), simpleEvent("user"))
+		cfg.BooleanEvaluation(context.Background(), "always-wonder", false, nil)
 	}
 	wg.Wait()
 	assert.Equal(t, models.EdgeActiveRest, cfg.EdgeType())
@@ -860,38 +742,34 @@ func (c *Config) edgeClient() interfaces.EdgeClient {
 	return c.client
 }
 
-// slowClosePlugin waits to be released when it is closed:
-type slowClosePlugin struct {
-	evaluationPlugin
-	closing chan struct{}
-	release chan struct{}
-}
-
-func (p *slowClosePlugin) Close() {
-	close(p.closing)
-	<-p.release
-}
-
-func TestSecondCloseWaitsForTheFirst(t *testing.T) {
+func TestSecondShutdownWaitsForTheFirst(t *testing.T) {
 	cfg := NewConfig("http://server", "env/key*", nil)
-	plugin := &slowClosePlugin{closing: make(chan struct{}), release: make(chan struct{})}
-	cfg.RegisterUsagePlugin(plugin)
+	closing, release := make(chan struct{}), make(chan struct{})
+	cfg.AddValueInterceptor(interfaces.FeatureValueInterceptor{
+		Intercept: func(context.Context, string, interfaces.FeatureRepository, *models.FeatureState) (interface{}, bool) {
+			return nil, false
+		},
+		Close: func() {
+			close(closing)
+			<-release
+		},
+	})
 
-	go cfg.Close()
-	<-plugin.closing
+	go cfg.Shutdown()
+	<-closing
 
 	second := make(chan struct{})
 	go func() {
-		cfg.Close()
+		cfg.Shutdown()
 		close(second)
 	}()
 	select {
 	case <-second:
-		t.Fatal("a second Close returned while the first was still closing plugins")
+		t.Fatal("a second Close returned while the first was still closing interceptors")
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	close(plugin.release)
+	close(release)
 	select {
 	case <-second:
 	case <-time.After(time.Second):
@@ -903,7 +781,7 @@ func TestPassiveEdgeClientChecksTheEdgeTypeUnderTheLock(t *testing.T) {
 	config := NewConfig("http://localhost", "default/env/key", nil)
 	mockClient := &mockEdgeClient{}
 
-	// as if the edge type changed to active REST after Send's lock-free check passed
+	// as if the edge type changed to active REST after pollIfPassive's lock-free check passed
 	config.ActiveRest(time.Minute)
 	config.client = mockClient
 	assert.Nil(t, config.passiveEdgeClient(), "an active REST client is never returned")
@@ -913,29 +791,26 @@ func TestPassiveEdgeClientChecksTheEdgeTypeUnderTheLock(t *testing.T) {
 	assert.Same(t, mockClient, config.passiveEdgeClient())
 }
 
-// closeCallingPlugin calls Config.Close from its own Close, as cleanup code might:
-type closeCallingPlugin struct {
-	evaluationPlugin
-	config *Config
-}
-
-func (p *closeCallingPlugin) Close() { p.config.Close() }
-
-func TestPluginCallingCloseFromCloseDoesNotHang(t *testing.T) {
+func TestInterceptorCallingShutdownFromCloseDoesNotHang(t *testing.T) {
 	cfg := NewConfig("http://server", "env/key*", nil)
 	cfg.Logger.SetOutput(new(bytes.Buffer))
 	cfg.WithCloseTimeout(50 * time.Millisecond)
-	cfg.RegisterUsagePlugin(&closeCallingPlugin{config: cfg})
+	cfg.AddValueInterceptor(interfaces.FeatureValueInterceptor{
+		Intercept: func(context.Context, string, interfaces.FeatureRepository, *models.FeatureState) (interface{}, bool) {
+			return nil, false
+		},
+		Close: func() { cfg.Shutdown() },
+	})
 
 	done := make(chan struct{})
 	go func() {
-		cfg.Close()
+		cfg.Shutdown()
 		close(done)
 	}()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("a plugin calling Close from its Close hung Close")
+		t.Fatal("an interceptor calling Close from its Close hung Close")
 	}
 }
 
@@ -946,4 +821,32 @@ func TestCloseTimeoutDefault(t *testing.T) {
 	assert.Equal(t, DefaultCloseTimeout, cfg.CloseTimeout())
 	cfg.WithCloseTimeout(time.Second)
 	assert.Equal(t, time.Second, cfg.CloseTimeout())
+}
+
+// withMinimumPollingInterval restores the applications' minimum polling interval (TestMain lowers it) for a test:
+func withMinimumPollingInterval(t *testing.T) {
+	lowered := limits.PollingInterval
+	limits.PollingInterval = MinPollingInterval
+	t.Cleanup(func() { limits.PollingInterval = lowered })
+}
+
+func TestPollingIntervalMinimum(t *testing.T) {
+	withMinimumPollingInterval(t)
+	newConfig := func() *Config { return NewConfig("http://localhost", "default/env/*key", nil) }
+
+	for _, config := range []*Config{newConfig().ActiveRest(4 * time.Second), newConfig().PassiveRest(time.Millisecond),
+		newConfig().ActiveRest(-time.Second), snapshotConfig(&SnapshotOptions{URL: "http://my.app/features"}).ActiveRest(time.Second)} {
+		assert.Error(t, config.Validate(), config.Timeout())
+	}
+	assert.ErrorContains(t, newConfig().ActiveRest(time.Second).Validate(), "at least 5s")
+
+	for _, config := range []*Config{newConfig().ActiveRest(5 * time.Second), newConfig().PassiveRest(time.Minute),
+		newConfig().ActiveRest(0), newConfig().PassiveRest(0), newConfig().Streaming(),
+		snapshotConfig(&SnapshotOptions{URL: "http://my.app/features"}).PassiveRest(5 * time.Second)} {
+		assert.NoError(t, config.Validate(), config.Timeout())
+	}
+
+	t.Setenv(EnvConnectType, "")
+	t.Setenv(EnvConnectInterval, "1s")
+	assert.Error(t, newConfig().Validate(), "the environment variable is checked too")
 }

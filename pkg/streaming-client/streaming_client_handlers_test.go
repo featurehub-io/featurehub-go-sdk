@@ -25,6 +25,7 @@ func TestStreamingClientHandlers(t *testing.T) {
 	logger.SetLevel(logrus.TraceLevel)
 	logBuffer := new(bytes.Buffer)
 	logger.SetOutput(logBuffer)
+	config.Logger = logger // the config reports the edge.stale stop
 
 	repository := core.NewClientFeatureHubRepository(logger)
 
@@ -84,9 +85,10 @@ func TestStreamingClientHandlers(t *testing.T) {
 	assert.Nil(t, deletedFeature)
 	assert.Contains(t, logBuffer.String(), "Deleted a feature")
 
-	// Check that the client knew not to trigger the readiness listener (because there was none):
-	assert.Contains(t, logBuffer.String(), "No registered readinessListener() to call")
+	// The first feature made the repository ready:
+	assert.True(t, repository.IsReady())
+	assert.Contains(t, logBuffer.String(), "Repository is ready")
 
-	// Check that the client knew not to trigger the readiness listener (because there was none):
+	// edge.stale stops the client:
 	assert.Contains(t, logBuffer.String(), "The FeatureHub server has requested that we close our connection")
 }
