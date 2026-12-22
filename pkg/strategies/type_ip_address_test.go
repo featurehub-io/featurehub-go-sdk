@@ -37,6 +37,8 @@ func TestIPAddress(t *testing.T) {
 		{ConditionalNotEquals, []interface{}{"10.0.0.0/33"}, "10.0.0.1", false},
 		{ConditionalExcludes, []interface{}{"10.0.0.0/8"}, "::1", false},
 		{ConditionalExcludes, []interface{}{"10.0.0.0/8"}, "10.0.0.256", false},
+		{ConditionalNotEquals, []interface{}{}, "::1", false},
+		{ConditionalNotEquals, []interface{}{}, "10.0.0.1", true},
 		{ConditionalEquals, []interface{}{"10.0.0.0/8"}, 10, false},
 		{ConditionalStartsWith, []interface{}{"10."}, "10.0.0.1", false},
 	} {

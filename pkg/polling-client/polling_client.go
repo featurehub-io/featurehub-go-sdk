@@ -48,6 +48,10 @@ type FeatureHubPollingClient struct {
 	whenPollingCacheExpires time.Time
 	once                    bool  // the interval is 0: poll once, and never again (whatever a pollInterval says)
 	stopReason              error // why the client stopped, set by the first stop
+
+	contextMu     sync.Mutex // makes context changes take turns
+	context       *string    // the context last asked for with ContextChange (nil: none yet)
+	contextLoaded bool       // its features have been delivered
 }
 
 var _ interfaces.EdgeClient = (*FeatureHubPollingClient)(nil)
@@ -143,13 +147,24 @@ func (c *FeatureHubPollingClient) Poll() error {
 }
 
 // ContextChange updates the x-featurehub context header and triggers an immediate poll.
-// Used for server-side feature evaluation when the user context changes.
+// Used for server-side feature evaluation when the user context changes. Asked for the current context again, it does
+// nothing if its features have arrived; the poll joins its request if that is in flight, and is a new request if it
+// failed (the protocol's polling_transport.context_changed.same_context).
 func (c *FeatureHubPollingClient) ContextChange(header string) {
-	c.polling.AttributeHeader(header)
+	c.contextMu.Lock()
+	defer c.contextMu.Unlock()
 
 	c.mu.Lock()
-	startable := c.startable
+	if c.context == nil || *c.context != header {
+		c.context, c.contextLoaded = &header, false
+	}
+	loaded, startable := c.contextLoaded, c.startable
 	c.mu.Unlock()
+	if loaded {
+		return
+	}
+
+	c.polling.AttributeHeader(header)
 	if !startable {
 		return
 	}
@@ -348,6 +363,9 @@ func (c *FeatureHubPollingClient) response(environments []*models.FeatureEnviron
 
 	var features []*models.FeatureState
 	for _, env := range environments {
+		if env == nil {
+			continue
+		}
 		for _, f := range env.Features {
 			f.EnvironmentID = env.ID
 			features = append(features, f)
@@ -355,4 +373,10 @@ func (c *FeatureHubPollingClient) response(environments []*models.FeatureEnviron
 	}
 
 	interfaces.ProcessFeaturesFor(c.repository, header, features)
+
+	c.mu.Lock()
+	if c.context != nil && *c.context == header {
+		c.contextLoaded = true
+	}
+	c.mu.Unlock()
 }

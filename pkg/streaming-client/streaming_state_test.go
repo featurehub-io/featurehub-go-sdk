@@ -44,7 +44,7 @@ func TestStreamingClientFeatures(t *testing.T) {
 
 	// Load the mock stream up with a "features" event:
 	client.events <- &testEvent{
-		data:  `[{"id":"id-bool","key":"booleanfeature","type":"BOOLEAN","value":true},{"id":"id-json","key":"jsonfeature","type":"JSON","value":"{\"is_crufty\": true}"},{"id":"id-num","key":"numberfeature","type":"NUMBER","value":123456789},{"id":"id-str","key":"stringfeature","type":"STRING","value":"this is a string"}]`,
+		data:  `[{"id":"id-bool","key":"booleanfeature","version":1,"type":"BOOLEAN","value":true},{"id":"id-json","key":"jsonfeature","version":1,"type":"JSON","value":"{\"is_crufty\": true}"},{"id":"id-num","key":"numberfeature","version":1,"type":"NUMBER","value":123456789},{"id":"id-str","key":"stringfeature","version":1,"type":"STRING","value":"this is a string"}]`,
 		event: "features",
 	}
 

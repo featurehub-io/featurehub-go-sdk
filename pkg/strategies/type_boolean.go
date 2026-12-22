@@ -1,36 +1,48 @@
 package strategies
 
+import "strings"
+
 // TypeBoolean is for true/false values:
 const TypeBoolean = "BOOLEAN"
 
-// toBool is a value as a BOOLEAN attribute reads it: a bool as it is, anything else true only if JSToString writes
-// it as exactly "true" (so "TRUE", "1" and "yes" are false).
-func toBool(value interface{}) bool {
-	if b, ok := value.(bool); ok {
-		return b
+// toBool is a value as a BOOLEAN attribute reads it, and whether it is a boolean: a bool, or the string "true" or
+// "false" in any case. Anything else ("yes", "1", " true", a number) is not one.
+func toBool(value interface{}) (result, ok bool) {
+	switch v := value.(type) {
+	case bool:
+		return v, true
+	case string:
+		switch strings.ToLower(v) {
+		case "true":
+			return true, true
+		case "false":
+			return false, true
+		}
 	}
-	return JSToString(value) == "true"
+	return false, false
 }
 
 // Boolean matches a BOOLEAN attribute (rollout-strategies.yaml matchers.BOOLEAN): EQUALS and NOT_EQUALS compare the
-// supplied value with the FIRST option (nil ones dropped; the rest are ignored), both read by toBool. No options,
-// or any other conditional, never matches. It never returns an error.
+// supplied value with the FIRST option that is a boolean (the rest are ignored), both read by toBool. A supplied
+// value that is not a boolean, no boolean options, or any other conditional, never matches (NOT_EQUALS included).
+// It never returns an error.
 func Boolean(conditional string, options []interface{}, value interface{}) (bool, error) {
-	var first interface{}
-	for _, option := range options {
-		if option != nil {
-			first = option
-			break
-		}
-	}
-	if first == nil {
+	supplied, ok := toBool(value)
+	if !ok {
 		return false, nil
 	}
-	switch conditional {
-	case ConditionalEquals:
-		return toBool(value) == toBool(first), nil
-	case ConditionalNotEquals:
-		return toBool(value) != toBool(first), nil
+	for _, option := range options {
+		first, ok := toBool(option)
+		if !ok {
+			continue
+		}
+		switch conditional {
+		case ConditionalEquals:
+			return supplied == first, nil
+		case ConditionalNotEquals:
+			return supplied != first, nil
+		}
+		return false, nil
 	}
 	return false, nil
 }

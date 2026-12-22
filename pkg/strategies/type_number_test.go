@@ -124,26 +124,14 @@ func TestNumberComparesWithAnyValue(t *testing.T) {
 	}
 }
 
-// INCLUDES, EXCLUDES, STARTS_WITH, ENDS_WITH and REGEX are string conditionals on the number as JavaScript writes
-// it:
-func TestNumberStringConditionals(t *testing.T) {
-	for _, c := range []struct {
-		conditional string
-		options     []interface{}
-		value       interface{}
-		result      bool
-	}{
-		{ConditionalStartsWith, []interface{}{1.0, 2.0}, "100.0", true},
-		{ConditionalEndsWith, []interface{}{"28"}, 1028, true},
-		{ConditionalIncludes, []interface{}{2.0}, 1.25, true},
-		{ConditionalIncludes, []interface{}{1.2, 1.4}, 1.3, false},
-		{ConditionalExcludes, []interface{}{1.2, 1.4}, 1.2, false},
-		{ConditionalExcludes, []interface{}{1.2, 1.4}, 1.3, true},
-		{ConditionalRegex, []interface{}{"7"}, 28, false},
-	} {
-		result, err := Number(c.conditional, c.options, c.value)
-		assert.NoError(t, err)
-		assert.Equal(t, c.result, result, "%s %v against %#v", c.conditional, c.options, c.value)
+// INCLUDES, EXCLUDES, STARTS_WITH, ENDS_WITH and REGEX never match a number, EXCLUDES included:
+func TestNumberStringConditionalsNeverMatch(t *testing.T) {
+	for _, conditional := range []string{ConditionalStartsWith, ConditionalEndsWith, ConditionalIncludes, ConditionalExcludes, ConditionalRegex} {
+		for _, options := range [][]interface{}{{28.0}, {"2"}, {5.0}, {}} {
+			result, err := Number(conditional, options, 28)
+			assert.NoError(t, err)
+			assert.False(t, result, "%s %v", conditional, options)
+		}
 	}
 }
 
@@ -180,12 +168,14 @@ func TestNumberIsStrict(t *testing.T) {
 		{ConditionalEquals, []interface{}{float64(1000)}, "1e3", false},
 		{ConditionalEquals, []interface{}{"1e3"}, 1000, false},
 		{ConditionalNotEquals, []interface{}{float64(1), float64(2)}, "abc", false},
-		{ConditionalExcludes, []interface{}{float64(1)}, "abc", false},
 		{ConditionalEquals, []interface{}{float64(28)}, "28", true},
 		{ConditionalEquals, []interface{}{"28"}, 28, true},
 		// no option is a number, so nothing is equal to one:
 		{ConditionalNotEquals, []interface{}{"1e3", nil}, 1000, true},
-		{ConditionalExcludes, []interface{}{"abc"}, 5, true},
+		// they compare as float64s, not exact decimals:
+		{ConditionalEquals, []interface{}{"2.50"}, 2.5, true},
+		{ConditionalEquals, []interface{}{0.1}, "0.10000000000000001", true},
+		{ConditionalEquals, []interface{}{0.3}, 0.30000000000000004, false},
 	}
 	for _, c := range cases {
 		result, err := Number(c.conditional, c.options, c.value)

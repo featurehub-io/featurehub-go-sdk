@@ -243,6 +243,27 @@ func TestExtraHeadersAreSentOnEveryConnection(t *testing.T) {
 	assert.Equal(t, "2", server.requestHeaders()[2].Get("Last-Event-ID"), "reconnections still resume")
 }
 
+// Edge's heartbeat is an ack whose data is a JSON string, not an object, with no id: it is ignored, and leaves the
+// Last-Event-ID as it was (the protocol's featurehub_edge.streaming.heartbeat).
+func TestTheHeartbeatIsIgnored(t *testing.T) {
+	server := &sseServer{}
+	ts := server.start(t, func(connection int, w http.ResponseWriter, f http.Flusher, r *http.Request) {
+		if connection == 1 {
+			fmt.Fprint(w, "id: 28\nevent: features\ndata: [{\"id\":\"f1\",\"key\":\"kwong-pastry\",\"version\":1,\"type\":\"BOOLEAN\",\"value\":true}]\n\n")
+			fmt.Fprint(w, "event: ack\ndata: \"❤️\"\n\nevent: ack\ndata: \"❤️\"\n\n")
+			return // end the stream, so it reconnects
+		}
+		f.Flush()
+		<-r.Context().Done()
+	})
+	client, repo := newSSETestClient(t, ts.URL, func(config *core.Config) { config.WithReconnectPolicy(quickReconnects) })
+
+	require.Eventually(t, func() bool { return len(server.connections()) == 2 }, 5*time.Second, 10*time.Millisecond)
+	assert.Equal(t, "28", server.connections()[1], "the heartbeats have no id")
+	assert.True(t, boolFeature(repo, "kwong-pastry"))
+	assert.False(t, client.Stopped())
+}
+
 // oneByteReader returns its data a byte at a time, so lines are split across reads:
 type oneByteReader struct{ data []byte }
 
@@ -261,6 +282,7 @@ func TestEventWatcherSeesFeatureHubEvents(t *testing.T) {
 		"event: ack\ndata: {}\n\n":                                       1,
 		"event:features\r\ndata: []\r\n\r\nevent: feature\ndata: {}\n\n": 2,
 		"event: bye\ndata: {}\n\nevent: failure\ndata: {}\n\n":           1,
+		"event: ack\ndata: \"❤️\"\n\n":                                   1, // the heartbeat
 		"event: error\ndata: {}\n\n":                                     0,
 		"data: event: ack\n\n: event: ack\n":                             0,
 		"event: acknowledged\n\n":                                        0,

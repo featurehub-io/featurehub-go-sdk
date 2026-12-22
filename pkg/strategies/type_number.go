@@ -67,11 +67,10 @@ func StrictNumber(value interface{}) (float64, bool) {
 }
 
 // Number matches a NUMBER attribute (rollout-strategies.yaml matchers.NUMBER, with strict_number). A supplied value
-// that is not a number never matches, whatever the conditional (NOT_EQUALS and EXCLUDES included); option values
-// that are not numbers are ignored, as nil ones are (so NOT_EQUALS and EXCLUDES with no number values are true).
-// EQUALS, NOT_EQUALS, GREATER, GREATER_EQUALS, LESS and LESS_EQUALS compare numerically, ANY option satisfying it
-// (NOT_EQUALS: none equal). INCLUDES, EXCLUDES, STARTS_WITH, ENDS_WITH and REGEX are STRING's, on the supplied
-// number as JSToString writes it ("100.0" is "100") and the number options as they are written. It never returns an
+// that is not a number never matches, whatever the conditional (NOT_EQUALS included); option values that are not
+// numbers are ignored, as nil ones are (so NOT_EQUALS with no number values is true). EQUALS, GREATER,
+// GREATER_EQUALS, LESS and LESS_EQUALS compare as float64s ("2.50" equals 2.5), ANY option satisfying it;
+// NOT_EQUALS: none is equal. INCLUDES, EXCLUDES, STARTS_WITH, ENDS_WITH and REGEX never match. It never returns an
 // error.
 func Number(conditional string, options []interface{}, value interface{}) (bool, error) {
 	supplied, ok := StrictNumber(value)
@@ -80,11 +79,9 @@ func Number(conditional string, options []interface{}, value interface{}) (bool,
 	}
 
 	numbers := make([]float64, 0, len(options))
-	texts := make([]string, 0, len(options))
 	for _, option := range options {
 		if number, ok := StrictNumber(option); ok {
 			numbers = append(numbers, number)
-			texts = append(texts, JSToString(option))
 		}
 	}
 
@@ -102,5 +99,5 @@ func Number(conditional string, options []interface{}, value interface{}) (bool,
 	case ConditionalLessEquals:
 		return anyOf(numbers, func(n float64) bool { return supplied <= n }), nil
 	}
-	return matchString(conditional, texts, JSToString(supplied)), nil
+	return false, nil
 }

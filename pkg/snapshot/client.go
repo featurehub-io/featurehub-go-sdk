@@ -46,6 +46,10 @@ type Client struct {
 	mu          sync.Mutex // guards the fields below
 	etag        string     // the ETag of the last features loaded
 	etagURL     string     // the request URL etag belongs to
+	changes     int        // counts context changes: an ETag from before one is not sent
+	etagChanges int        // changes when etag's request was made
+	context     string     // the context (its header) last asked for
+	loaded      bool       // that context's features have been loaded
 	nextAllowed time.Time  // before this, an unforced request does nothing
 	started     bool       // Connect has been called
 	timer       *time.Timer
@@ -128,17 +132,35 @@ func (c *Client) Poll() error {
 	return nil
 }
 
-// ContextChange fetches the features for the new context (the config's ContextAttributes) straight away. Before
-// Connect it does nothing, as Connect's first request uses the context.
-func (c *Client) ContextChange(string) {
+// ContextChange fetches the features for the new context (the config's ContextAttributes, whose x-featurehub header
+// is given) straight away, and forgets the ETag: only a full set answers a context change, not a 304. Asked for the
+// current context again, it does nothing if its features have been loaded, waits for its request if that is in
+// progress, and makes a new one if it failed. Before Connect it requests nothing, as Connect's first request uses the
+// context.
+func (c *Client) ContextChange(header string) {
+	if !c.options.SendContext {
+		return
+	}
 	c.mu.Lock()
-	started := c.started
+	if c.context != header {
+		c.context, c.loaded = header, false
+		c.changes++
+	}
+	wanted := c.started && !c.loaded
 	c.mu.Unlock()
-	if !started || !c.options.SendContext {
+	if !wanted {
 		return
 	}
 	go func() {
-		if err := c.request(true); err != nil {
+		c.requestMu.Lock()
+		defer c.requestMu.Unlock()
+		c.mu.Lock()
+		loaded := c.loaded
+		c.mu.Unlock()
+		if loaded {
+			return // by the request this one waited for
+		}
+		if err := c.requestLocked(true); err != nil {
 			c.logger.WithError(err).Error("featurehub: could not fetch the feature snapshot for the new context")
 		}
 	}()
@@ -277,7 +299,8 @@ func (c *Client) requestLocked(force bool) error {
 		return nil
 	}
 	etag := ""
-	if c.etagURL == requestURL {
+	changes := c.changes
+	if c.etagURL == requestURL && c.etagChanges == changes {
 		etag = c.etag
 	}
 	c.mu.Unlock()
@@ -333,10 +356,15 @@ func (c *Client) requestLocked(force bool) error {
 		if c.etag == "" && snapshot.SHA != "" {
 			c.etag = models.ETag(snapshot.SHA)
 		}
-		c.etagURL = requestURL
+		c.etagURL, c.etagChanges = requestURL, changes
 		c.mu.Unlock()
 		c.fresh(started)
 		interfaces.ProcessFeaturesFor(c.repository, header, snapshot.Features)
+		c.mu.Lock()
+		if c.context == header {
+			c.loaded = true
+		}
+		c.mu.Unlock()
 		return nil
 	case status >= 400 && status < 500 && status != http.StatusTooManyRequests: // your own server may rate-limit
 		reason := errors.NewStopReason(errors.ErrKeyRejected, fmt.Sprintf("status %d", status))

@@ -194,16 +194,21 @@ func (b *PollingBase) Poll() error {
 	b.busy = true
 	b.mu.Unlock()
 
-	// a poll whose context changed while it was in flight is made again for the new context (a few times at most)
-	err := b.doPoll()
-	for retries := 0; goerrors.Is(err, errContextChanged) && retries < maxContextRetries; retries++ {
-		err = b.doPoll()
-	}
-	if goerrors.Is(err, errContextChanged) {
-		err = nil
+	// A poll whose context changed while it was in flight is made again for the new context, whatever it came to
+	// (unless the key was rejected, which goes for every context): the change's own poll joined this one, so nothing
+	// else would fetch it. The header is checked as busy is cleared, so a change is either seen here or polls itself.
+	var err error
+	for {
+		var header string
+		header, err = b.doPoll()
+		b.mu.Lock()
+		if httpErr, ok := goerrors.AsType[*HTTPError](err); b.stopped || b.header == header || ok && isFatalStatus(httpErr.StatusCode) {
+			break
+		}
+		b.mu.Unlock()
+		b.logger.Debug("The context changed while polling: polling again for the new one")
 	}
 
-	b.mu.Lock()
 	b.busy = false
 	b.awaitingFirstPollResult = false
 	waiters := b.waiters
@@ -218,14 +223,18 @@ func (b *PollingBase) Poll() error {
 	return err
 }
 
-func (b *PollingBase) doPoll() error {
+// doPoll makes one request, and returns the x-featurehub header it was made for:
+func (b *PollingBase) doPoll() (string, error) {
 	b.mu.Lock()
 	header := b.header
 	shaHeader := b.shaHeader
 	etag := b.etag
 	extraHeaders := b.extraHeaders
 	b.mu.Unlock()
+	return header, b.pollFor(header, shaHeader, etag, extraHeaders)
+}
 
+func (b *PollingBase) pollFor(header, shaHeader, etag string, extraHeaders map[string]string) error {
 	// contextSha and sdk_version follow the API keys, in that order (the base URL already has ?apiKey=...)
 	pollURL := b.url
 	params := models.EdgeParameters(shaHeader)
@@ -283,12 +292,11 @@ func (b *PollingBase) doPoll() error {
 	// body, so we stop even if the body is empty or cannot be decoded:
 	stale := resp.StatusCode == 236
 
-	b.mu.Lock()
-	b.etag = resp.Header.Get("ETag")
 	if stale {
+		b.mu.Lock()
 		b.stopped = true
+		b.mu.Unlock()
 	}
-	b.mu.Unlock()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -321,30 +329,24 @@ func (b *PollingBase) doPoll() error {
 		return nil
 	}
 
-	// delivered only if the context is still the one it was requested for
+	// delivered only if the context is still the one it was requested for (Poll then polls again), and only then is the
+	// ETag kept: a 304 for features that were never delivered would lose them
 	b.applyMu.Lock()
 	defer b.applyMu.Unlock()
 	b.mu.Lock()
-	current := b.header
+	current := b.header == header
+	if current {
+		b.etag = resp.Header.Get("ETag")
+	}
 	b.mu.Unlock()
-	if current != header {
-		b.logger.Debug("The context changed while polling: polling again for the new one")
-		if stale {
-			return nil // stopped: nothing more can be fetched
-		}
-		return errContextChanged
+	if !current {
+		return nil
 	}
 
 	b.callback(environments, header)
 
 	return nil
 }
-
-// errContextChanged is a poll whose context changed while it was in flight: its response is not delivered.
-var errContextChanged = goerrors.New("the context changed while polling")
-
-// maxContextRetries is how many times a poll is repeated because its context changed while it was in flight:
-const maxContextRetries = 3
 
 // applyPollInterval sets the polling frequency from a 200 or 236 response's environments (the protocol's
 // featurehub_edge.polling.poll_interval): the smallest pollInterval of at least 5 seconds (1 in test mode), or the

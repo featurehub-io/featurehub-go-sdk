@@ -159,7 +159,7 @@ func (ss Strategies) MatchAt(clientContext *Context, featureId string, now time.
 // (rollout-strategies.yaml algorithm.attributes_match):
 //   - the context's value of the attribute (Context.Attribute); for a DATE or DATETIME attribute the
 //     context doesn't supply (or "now" given as an empty list), today's UTC date or the time now, to the second
-//   - absent: no match; a list is its non-nil elements, which match if ANY does (an empty list never matches)
+//   - absent: no match; otherwise the elements supplied must match (see matchesElements)
 func (s Strategy) proceedWithAttributes(clientContext *Context, now time.Time) bool {
 	for _, sa := range s.Attributes {
 		if sa == nil {
@@ -180,20 +180,36 @@ func (s Strategy) proceedWithAttributes(clientContext *Context, now time.Time) b
 			list = []interface{}{supplied}
 		}
 
-		matched := false
-		for _, element := range list {
-			if element != nil && sa.matches(element) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
+		if !sa.matchesElements(list) {
 			logger.Tracef("Didn't match attribute strategy (%s:%s %s %v) for %v", sa.ID, sa.FieldName, sa.Conditional, sa.Values, supplied)
 			return false
 		}
 	}
 
 	return true
+}
+
+// matchesElements reports whether the elements the context supplies (a single value is one) match the attribute: ANY
+// of them, or for NOT_EQUALS and EXCLUDES EVERY one, so that none of a user's values is excluded. A nil element, or
+// one that isn't of the attribute's type (strategies.Converts), is dropped; with none left it doesn't match, whatever
+// the conditional.
+func (sa *StrategyAttribute) matchesElements(elements []interface{}) bool {
+	every := sa.Conditional == strategies.ConditionalNotEquals || sa.Conditional == strategies.ConditionalExcludes
+	matched := false
+	for _, element := range elements {
+		switch {
+		case element == nil:
+			continue
+		case sa.matches(element):
+			if !every {
+				return true
+			}
+			matched = true
+		case every && strategies.Converts(sa.Type, element):
+			return false
+		}
+	}
+	return matched
 }
 
 // matches applies the attribute's matcher, for its type, to one supplied value (an unknown type never matches):

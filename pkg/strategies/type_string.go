@@ -12,8 +12,8 @@ func String(conditional string, options []interface{}, value interface{}) (bool,
 	return matchString(conditional, stringValues(options), JSToString(value)), nil
 }
 
-// matchString applies conditional to the supplied string and the option strings, as STRING does (DATE, DATETIME
-// and NUMBER's string conditionals use it too):
+// matchString applies conditional to the supplied string and the option strings, as STRING does (DATE and DATETIME
+// use it too):
 func matchString(conditional string, options []string, supplied string) bool {
 	switch conditional {
 	case ConditionalEquals:

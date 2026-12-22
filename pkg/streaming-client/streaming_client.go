@@ -37,6 +37,7 @@ type StreamingClient struct {
 	policy        core.ReconnectPolicy // how the stream reconnects (see handleStreamError)
 	attempts      atomic.Int32         // consecutive failed connections since one last delivered a FeatureHub event
 	tracker       *connectionTracker   // follows each connection, for the short-connection rule
+	eventID       eventID              // the Last-Event-ID the next connection sends
 	serverRetry   atomic.Int64         // the server's SSE retry: delay (a time.Duration), zero if it sent none
 }
 
@@ -94,12 +95,23 @@ func (b *cancelOnClose) Close() error {
 // answering with an HTML page would look like a stream that opens and ends at once. tracker (if set) is told when
 // each request is sent, when its stream opens and ends, and of each FeatureHub event it delivers (see eventWatcher
 // and connectionTracker).
+//
+// eventID (if set) supplies the request's Last-Event-ID, in place of the library's own: the library keeps every
+// event's id, whether or not the event could be read.
 type eventStreamTransport struct {
 	next    http.RoundTripper
 	tracker *connectionTracker
+	eventID *eventID
 }
 
 func (t eventStreamTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.eventID != nil {
+		req = req.Clone(req.Context()) // the library reuses its request's headers
+		req.Header.Del("Last-Event-ID")
+		if id := t.eventID.last(); id != "" {
+			req.Header.Set("Last-Event-ID", id)
+		}
+	}
 	if t.tracker != nil {
 		// the short-connection threshold runs from the request, so a server slow to answer can't make a long
 		// connection look short
@@ -175,9 +187,9 @@ func (w *eventWatcher) endLine() {
 // sseHTTPClient is the HTTP client of a streaming client. It has no overall timeout (the stream is long lived),
 // only a limit on waiting for the response headers (connectTimeout: the read timeout only applies once the
 // response has started, so without it a server that accepts the connection but never answers would block Connect
-// forever); it only accepts an event stream, and tells tracker (if set) about each connection:
-func sseHTTPClient(connectTimeout time.Duration, tracker *connectionTracker) *http.Client {
-	return &http.Client{Transport: eventStreamTransport{next: headerTimeoutTransport{timeout: connectTimeout}, tracker: tracker}}
+// forever); it only accepts an event stream, tells tracker (if set) about each connection, and sends eventID (if set):
+func sseHTTPClient(connectTimeout time.Duration, tracker *connectionTracker, eventID *eventID) *http.Client {
+	return &http.Client{Transport: eventStreamTransport{next: headerTimeoutTransport{timeout: connectTimeout}, tracker: tracker, eventID: eventID}}
 }
 
 // eventsourceLogger sends the eventsource library's connection messages (e.g. reconnects) to the debug log:
@@ -247,7 +259,7 @@ func NewStreamingClient(config *core.Config, repository interfaces.InternalRepos
 	// Last-Event-ID) rather than blocking forever. The reconnect policy's delay is waited in handleStreamError, so
 	// the library's own delay is zero (or the server's retry: delay, which handleStreamError allows for):
 	stream, err := eventsource.SubscribeWithRequestAndOptions(req,
-		eventsource.StreamOptionHTTPClient(sseHTTPClient(config.SSEConnectTimeout(), client.tracker)),
+		eventsource.StreamOptionHTTPClient(sseHTTPClient(config.SSEConnectTimeout(), client.tracker, &client.eventID)),
 		eventsource.StreamOptionReadTimeout(config.SSEReadTimeout()),
 		eventsource.StreamOptionInitialRetry(0),
 		eventsource.StreamOptionErrorHandler(client.handleStreamError),

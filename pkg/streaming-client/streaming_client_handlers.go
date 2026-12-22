@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	goerrors "errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
@@ -133,8 +134,19 @@ func (c *StreamingClient) handleEvents() {
 	}
 }
 
-// handleEvent deals with one server-side event:
+// handleEvent deals with one server-side event, and then notes its id. An event whose features can't be read has not
+// been received, so it loses the Last-Event-ID (see eventID); the features held are kept.
 func (c *StreamingClient) handleEvent(event eventsource.Event) {
+	c.eventID.starting()
+	readable := c.applyEvent(event)
+	if !readable {
+		c.logger.WithField("event", event.Event()).Warn("Features could not be read: the next connection will ask for all of them again")
+	}
+	c.eventID.handled(event.Id(), readable, models.Event(event.Event()) == models.FHFeatures)
+}
+
+// applyEvent applies one event, and reports whether it could be read (an event that carries no features always is):
+func (c *StreamingClient) applyEvent(event eventsource.Event) bool {
 	// Handle the different types of events that can be received on this channel:
 	switch models.Event(event.Event()) {
 
@@ -154,9 +166,10 @@ func (c *StreamingClient) handleEvent(event eventsource.Event) {
 	// Delete a feature from our list:
 	case models.FHDeleteFeature:
 		feature := &models.FeatureState{}
-		if err := json.Unmarshal([]byte(event.Data()), feature); err != nil {
-			c.logger.WithError(err).WithField("event", "feature").Error("Error unmarshaling SSE payload")
-			return
+		// (null would decode to nothing, without an error)
+		if err := json.Unmarshal([]byte(event.Data()), feature); err != nil || strings.TrimSpace(event.Data()) == "null" {
+			c.logger.WithError(err).WithField("event", event.Event()).Error("Error unmarshaling SSE payload")
+			return false
 		}
 
 		feature.EnvironmentID = c.config.EnvironmentID()
@@ -169,10 +182,14 @@ func (c *StreamingClient) handleEvent(event eventsource.Event) {
 
 	// One specific feature (replaces the previous version):
 	case models.FHFeature:
-		feature := &models.FeatureState{}
-		if err := json.Unmarshal([]byte(event.Data()), feature); err != nil {
-			c.logger.WithError(err).WithField("event", "feature").Error("Error unmarshaling SSE payload")
-			return
+		feature, err := models.DecodeFeature([]byte(event.Data()))
+		if err != nil {
+			c.logger.WithError(err).WithField("event", event.Event()).Error("Error unmarshaling SSE payload")
+			return false
+		}
+		if feature == nil {
+			c.logger.WithField("event", event.Event()).Warn("Skipped a feature without an id, key, version or type")
+			return true
 		}
 
 		feature.EnvironmentID = c.config.EnvironmentID()
@@ -181,13 +198,12 @@ func (c *StreamingClient) handleEvent(event eventsource.Event) {
 
 	// An entire feature set (replaces what we currently have):
 	case models.FHFeatures:
-		var features []*models.FeatureState
-		if err := json.Unmarshal([]byte(event.Data()), &features); err != nil {
-			c.logger.WithError(err).WithField("event", "features").Error("Error unmarshaling SSE payload")
-			return
+		features, err := models.DecodeFeatures([]byte(event.Data()))
+		if err != nil {
+			c.logger.WithError(err).WithField("event", event.Event()).Error("Error unmarshaling SSE payload")
+			return false
 		}
 
-		// set their EnvironmentID
 		for _, feature := range features {
 			feature.EnvironmentID = c.config.EnvironmentID()
 		}
@@ -198,6 +214,7 @@ func (c *StreamingClient) handleEvent(event eventsource.Event) {
 	default:
 		c.logger.WithField("event", event.Event()).Trace("Received SSE event")
 	}
+	return true
 }
 
 // stopForEvent stops the client for good after a failure event from the server - it disconnects and

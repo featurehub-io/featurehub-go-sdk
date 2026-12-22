@@ -374,15 +374,18 @@ func sameStrategyID(a, b *string) bool {
 	return (a == nil && b == nil) || (a != nil && b != nil && *a == *b)
 }
 
-// changedVersion reports whether replacing held (or nil) with incoming is a change to report: a new feature, or
-// a new version. A same-version replacement (a new context's value) is not.
+// changedVersion reports whether replacing held (or nil) with incoming is a change to report: a new feature (one
+// with another id included), or a new version. A same-version replacement (a new context's value) is not.
 func changedVersion(held, incoming *models.FeatureState) bool {
-	return held == nil || held.Version != incoming.Version
+	return held == nil || held.ID != incoming.ID || held.Version != incoming.Version
 }
 
 // ProcessFeatures replaces the entire feature set from an SSE event payload (or a poll, or a snapshot): each
 // feature replaces the one with its key by the update rule (see replaces), and features not in the set are
-// removed. The keys that changed are those that are new, have a new version, or are no longer there:
+// removed. One with a held feature's key and another id is another feature (the held one was deleted, and its key
+// used again, from a low version), so it replaces the held one whatever the versions. (Not so for a single feature,
+// which may be a late update to the old one: ProcessFeature.) The keys that changed are those that are new, have a
+// new version, or are no longer there:
 //
 // The features are not known to belong to any context: an edge client that sends the context gives its features
 // to ProcessFeaturesForContext instead.
@@ -402,9 +405,10 @@ func (r *ClientFeatureHubRepository) processFeatures(context string, forContext 
 	oldFeatures := r.featureMap()
 	newFeatures := make(map[string]*models.FeatureState, len(features))
 	changed := make([]string, 0)
-	for _, f := range features {
+	for _, f := range onePerKey(features) {
 		held := oldFeatures[f.Key]
-		if !replaces(held, f) {
+		another := held != nil && held.ID != f.ID && held.ID != "" && f.ID != ""
+		if !another && !replaces(held, f) {
 			newFeatures[f.Key] = held
 			continue
 		}
@@ -426,6 +430,19 @@ func (r *ClientFeatureHubRepository) processFeatures(context string, forContext 
 	if listener := r.listener.Load(); forContext && listener != nil && listener.contextFeatures != nil {
 		listener.contextFeatures()
 	}
+}
+
+// onePerKey takes one feature for each key of a full set: the highest version, and the last of those with the same
+// one. Several environments (API keys) can each have a feature with the same key, and as each would replace the
+// other, the value would otherwise depend on what is held.
+func onePerKey(features []*models.FeatureState) map[string]*models.FeatureState {
+	chosen := make(map[string]*models.FeatureState, len(features))
+	for _, f := range features {
+		if other := chosen[f.Key]; other == nil || f.Version >= other.Version {
+			chosen[f.Key] = f
+		}
+	}
+	return chosen
 }
 
 // ProcessDeleteFeature removes a feature from the cache from an SSE event payload:

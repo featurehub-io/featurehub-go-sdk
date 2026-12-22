@@ -18,18 +18,17 @@ const TypeIPAddress = "IP_ADDRESS"
 // it; NOT_EQUALS and EXCLUDES: none does. Any other conditional, an invalid address or block, or IPv6, never
 // matches. It never returns an error.
 func IPAddress(conditional string, options []interface{}, value interface{}) (bool, error) {
-	supplied := JSToString(value)
+	first, last, err := parseSuppliedIP(JSToString(value))
+	if err != nil {
+		return false, nil
+	}
 	contains := func() (bool, bool) {
 		for _, option := range stringValues(options) {
 			block, err := parseNetmask(option)
 			if err != nil {
 				return false, false
 			}
-			in, err := block.contains(supplied)
-			if err != nil {
-				return false, false
-			}
-			if in {
+			if block.contains(first) && block.contains(last) {
 				return true, true
 			}
 		}
@@ -109,24 +108,22 @@ func (n *netmask) last() uint32 {
 	return uint32(uint64(n.net) + uint64(1)<<(32-n.bitmask) - 1)
 }
 
-// contains reports whether address (an address, or a block) is in the block:
-func (n *netmask) contains(address string) (bool, error) {
-	if strings.Index(address, "/") > 0 || len(strings.Split(address, ".")) != 4 {
-		other, err := parseNetmask(address)
-		if err != nil {
-			return false, err
-		}
-		return n.containsLong(other.first()) && n.containsLong(other.last()), nil
-	}
-	long, err := ip2long(address)
-	if err != nil {
-		return false, err
-	}
-	return n.containsLong(long), nil
+// contains reports whether an address is in the block:
+func (n *netmask) contains(long uint32) bool {
+	return long&n.mask == n.net&n.mask
 }
 
-func (n *netmask) containsLong(long uint32) bool {
-	return long&n.mask == n.net&n.mask
+// parseSuppliedIP is the first and last addresses of a supplied address (the same one twice) or block:
+func parseSuppliedIP(address string) (first, last uint32, err error) {
+	if strings.Index(address, "/") > 0 || len(strings.Split(address, ".")) != 4 {
+		block, err := parseNetmask(address)
+		if err != nil {
+			return 0, 0, err
+		}
+		return block.first(), block.last(), nil
+	}
+	long, err := ip2long(address)
+	return long, long, err
 }
 
 // ip2long is an IPv4 address's 32-bit value: a dotted quad, or the short forms a.b.c (c 16 bits), a.b (b 24 bits)

@@ -8,7 +8,8 @@ import (
 
 // isoDateTimePattern is the only form a string may take to be a date or date-time (rollout-strategies.yaml
 // matchers.iso_date_time), matched case-insensitively after trimming. It is deliberately not a lenient parser:
-// "2020-06-15 10:00:00Z" (a space) or "15/06/2020" is not a date-time.
+// "2020-06-15 10:00:00Z" (a space) or "15/06/2020" is not a date-time. Nor is one that fits the pattern but isn't
+// real (matchers.iso_date_time.real): 2020-02-30, 24:00, or an offset over 23:59.
 var isoDateTimePattern = regexp.MustCompile(`^(\d{4})-(\d{2})-(\d{2})(T(\d{2}):(\d{2})(:(\d{2})(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$`)
 
 // ParseISODateTime reads a date-time as every FeatureHub SDK does: a time.Time is its instant, and a string
@@ -36,6 +37,8 @@ func ParseISODateTime(value interface{}) (time.Time, bool) {
 			switch zone := parts[10]; {
 			case zone == "Z":
 				layout += "Z07:00"
+			case zone >= "+24" && zone[0] == '+', zone >= "-24" && zone[0] == '-':
+				return time.Time{}, false // time.Parse checks the rest, but accepts an offset of 24:00
 			case len(zone) == 6:
 				layout += "-07:00"
 			case len(zone) == 5:

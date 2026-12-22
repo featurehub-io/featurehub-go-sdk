@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"reflect"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,45 +65,6 @@ func jsNumberString(f float64) string {
 	return strconv.FormatFloat(f, 'f', -1, 64)
 }
 
-var (
-	jsDecimalPattern = regexp.MustCompile(`^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$`)
-	jsHexPattern     = regexp.MustCompile(`^0[xX]([0-9a-fA-F]+)$`)
-	jsBinaryPattern  = regexp.MustCompile(`^0[bB]([01]+)$`)
-	jsOctalPattern   = regexp.MustCompile(`^0[oO]([0-7]+)$`)
-)
-
-// jsNumber is JavaScript's Number(s) (js_conversions.js_number), used only to compare the parts of semantic
-// versions: the whole trimmed string must be numeric (0x, 0b and 0o prefixes included), an empty string is 0, and
-// anything else is NaN.
-func jsNumber(s string) float64 {
-	t := strings.TrimSpace(s)
-	switch t {
-	case "":
-		return 0
-	case "Infinity", "+Infinity":
-		return math.Inf(1)
-	case "-Infinity":
-		return math.Inf(-1)
-	}
-	for base, pattern := range map[int]*regexp.Regexp{16: jsHexPattern, 2: jsBinaryPattern, 8: jsOctalPattern} {
-		if parts := pattern.FindStringSubmatch(t); parts != nil {
-			n, err := strconv.ParseUint(parts[1], base, 64)
-			if err != nil {
-				return math.Inf(1)
-			}
-			return float64(n)
-		}
-	}
-	if !jsDecimalPattern.MatchString(t) {
-		return math.NaN()
-	}
-	f, err := strconv.ParseFloat(t, 64)
-	if err != nil && !math.IsInf(f, 0) {
-		return math.NaN()
-	}
-	return f
-}
-
 // compareStrings orders strings by UTF-16 code unit, as JavaScript does (js_conversions.string_compare): -1, 0 or
 // 1. It differs from Go's byte order only for characters above U+FFFF against those from U+E000 to U+FFFF.
 func compareStrings(a, b string) int {
@@ -145,16 +105,17 @@ var patterns sync.Map
 const regexTimeout = 100 * time.Millisecond
 
 // regexMatch reports whether pattern is found in value (js_conversions.regex): an ECMAScript regular expression
-// (regexp2 in ECMAScript mode: lookahead, lookbehind, \b and \d as in JavaScript), searched, not anchored unless
+// (regexp2 in ECMAScript mode, with what it reads differently translated: translateRegex), searched, not anchored unless
 // the pattern anchors. An invalid pattern, or a match that runs out of time, never matches.
 func regexMatch(value, pattern string) bool {
 	compiled, ok := patterns.Load(pattern)
 	if !ok {
-		re, err := regexp2.Compile(pattern, regexp2.ECMAScript)
-		if err != nil {
-			re = nil
-		} else {
-			re.MatchTimeout = regexTimeout
+		var re *regexp2.Regexp
+		if translated, ok := translateRegex(pattern); ok {
+			if parsed, err := regexp2.Compile(translated, regexp2.ECMAScript); err == nil {
+				parsed.MatchTimeout = regexTimeout
+				re = parsed
+			}
 		}
 		compiled, _ = patterns.LoadOrStore(pattern, re)
 	}

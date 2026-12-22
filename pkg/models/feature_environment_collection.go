@@ -1,6 +1,7 @@
 package models
 
 import (
+	"encoding/json"
 	"math"
 	"time"
 )
@@ -14,6 +15,25 @@ type FeatureEnvironmentCollection struct {
 	// 1.2.0, sent to sdk_version 2): any JSON value, as one that isn't a whole number is ignored rather than failing
 	// the whole response. See ServerPollInterval.
 	PollInterval any `json:"pollInterval,omitempty"`
+}
+
+// UnmarshalJSON leaves out features that aren't valid (see DecodeFeatures); null features are none.
+func (c *FeatureEnvironmentCollection) UnmarshalJSON(data []byte) error {
+	type plain FeatureEnvironmentCollection
+	var decoded struct {
+		plain
+		Features json.RawMessage `json:"features"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*c = FeatureEnvironmentCollection(decoded.plain)
+	if len(decoded.Features) == 0 || string(decoded.Features) == "null" {
+		return nil
+	}
+	features, err := DecodeFeatures(decoded.Features)
+	c.Features = features
+	return err
 }
 
 // ServerPollInterval is the polling interval the environments ask for (the protocol's

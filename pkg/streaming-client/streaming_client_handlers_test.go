@@ -53,7 +53,7 @@ func TestStreamingClientHandlers(t *testing.T) {
 
 	// Load the mock stream up with a "feature" event (which we'll delete):
 	client.events <- &testEvent{
-		data:  `{"id":"id-featuretodelete","key":"featuretodelete","type":"BOOLEAN","value":true}`,
+		data:  `{"id":"id-featuretodelete","key":"featuretodelete","type":"BOOLEAN","value":true,"version":1}`,
 		event: "feature",
 	}
 

@@ -46,9 +46,9 @@ func (c *Config) Init(evaluationContext openfeature.EvaluationContext) error {
 
 // InitWithContext implements openfeature.ContextAwareStateHandler. OpenFeature calls it when the provider is
 // registered. It connects to FeatureHub and waits for the first features: until ctx is done, for at most
-// WithWaitForData if it is set. For a server-evaluated SDK key (one without a "*"), the evaluation context given
-// (OpenFeature's global context when the provider is registered) is sent to the server, which evaluates the
-// features for it. It is the provider's one active context: an evaluation with another context changes it, and
+// WithWaitForData if it is set (connecting included). For a server-evaluated SDK key (one without a "*"), the
+// evaluation context given (OpenFeature's global context when the provider is registered) is sent to the server,
+// which evaluates the features for it. It is the provider's one active context: an evaluation with another context changes it, and
 // waits for that context's features (see resolve).
 //
 // It fails with a PROVIDER_FATAL error if FeatureHub stops the connection for good (e.g. the SDK key is rejected)
@@ -77,8 +77,8 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 		header = new(models.HeaderFromAttributes(attributes))
 		c.setActiveContext(*header, attributes)
 	}
-	if err := c.connect(header); err != nil {
-		return initError(err)
+	if err := c.connectWithin(ctx, start, header); err != nil {
+		return err
 	}
 
 	if err := c.waitForData(ctx, start); err != nil {
@@ -88,6 +88,55 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 		return c.waitForContext(ctx, start, *header)
 	}
 	return nil
+}
+
+// connectWithin is connect, waiting no longer than Init may (until ctx is done, or WaitForData from start runs out):
+// connecting makes the first request, and a server can accept it and never answer (the protocol's
+// providers.initialisation.covers_start). When Init gives up, connecting carries on, and PROVIDER_READY announces the
+// features if they arrive.
+func (c *Config) connectWithin(ctx context.Context, start time.Time, header *string) error {
+	var deadline <-chan time.Time
+	if c.WaitForData != nil {
+		timer := time.NewTimer(*c.WaitForData - time.Since(start))
+		defer timer.Stop()
+		deadline = timer.C
+	}
+
+	result := make(chan error)
+	abandoned := make(chan struct{})
+	go func() {
+		err := c.connect(header)
+		select {
+		case result <- err:
+		case <-abandoned:
+			if err != nil && c.Logger != nil {
+				c.Logger.WithError(err).Error("connecting failed, after Init had given up waiting for it")
+			}
+		}
+	}()
+
+	select {
+	case err := <-result:
+		if err != nil {
+			return initError(err)
+		}
+		return nil
+	case <-ctx.Done():
+		close(abandoned)
+		return c.gaveUp(ctx.Err())
+	case <-deadline:
+		close(abandoned)
+		return c.gaveUp(c.notReadyInTime())
+	}
+}
+
+// notReadyInTime is the (GENERAL) error of an Init whose WaitForData ran out:
+func (c *Config) notReadyInTime() error {
+	cause := fmt.Errorf("%s did not become ready within %s", c.source(), *c.WaitForData)
+	return &providerInitError{
+		init:  &openfeature.ProviderInitError{ErrorCode: openfeature.GeneralCode, Message: cause.Error()},
+		cause: cause,
+	}
 }
 
 // waitForContext waits, after the first features, for the features of the context Init was given, for a source
@@ -186,11 +235,7 @@ func (c *Config) waitForData(ctx context.Context, start time.Time) error {
 		case <-ctx.Done():
 			return c.gaveUp(ctx.Err())
 		case <-deadline:
-			cause := fmt.Errorf("%s did not become ready within %s", c.source(), *c.WaitForData)
-			return c.gaveUp(&providerInitError{
-				init:  &openfeature.ProviderInitError{ErrorCode: openfeature.GeneralCode, Message: cause.Error()},
-				cause: cause,
-			})
+			return c.gaveUp(c.notReadyInTime())
 		case <-ticker.C:
 			if c.closed.Load() {
 				return initError(errors.NewErrConfigClosed())

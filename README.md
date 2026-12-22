@@ -96,12 +96,13 @@ Every request to FeatureHub carries the `sdk_version=2` query parameter (the ver
 speaks, not the SDK's release), after the API keys and `contextSha`, so that every FeatureHub SDK sends the same
 URL and a CDN in front of FeatureHub caches one copy. A query string on the server address is kept, first.
 
-A FeatureHub `Cache-Control: max-age` on a `200` or `236` response replaces a non-zero interval, but never with
-less than 5 seconds (`max-age=1` polls every 5 seconds). `max-age` on any other response is ignored.
+FeatureHub can replace a non-zero interval with its own, sent with the features (`pollInterval`, in whole seconds).
+One of less than 5 seconds is ignored, the smallest is used if there are several, and your interval applies again
+when none is sent. The `Cache-Control` header is never read.
 
 OpenFeature calls the provider's `Init` when it is registered and `Shutdown` when it is replaced or OpenFeature is
 shut down. `Init` waits for the first features until its context is done (`SetProviderWithContextAndWait`), or for
-at most `WithWaitForData` if it is set. If they haven't arrived by then, it fails (the provider is in
+at most `WithWaitForData` if it is set; both cover connecting, even to a server that never answers. If they haven't arrived by then, it fails (the provider is in
 OpenFeature's `ERROR` state) and the provider emits `PROVIDER_READY` when they do. `SetProvider` (without waiting)
 initialises the provider in the background. A provider that has been shut down cannot be used again.
 
@@ -172,9 +173,8 @@ contexts):
 
 The well-known names (`session`, `device`, `platform`, `country`, `version`) are recognised in any case.
 Attributes with a nil value are skipped. Values must be strings, numbers, booleans, `time.Time`s, or lists of
-those (a list matches a strategy if any of its values does); anything else, such as a map, is an
-`INVALID_CONTEXT` error. Strategies compare values as their type: a number given as a string (`"28"`) matches a
-number strategy. Numbers are strict: a string is a number only if it is exactly a decimal number (`"28"`,
+those (see lists below); anything else, such as a map, is an `INVALID_CONTEXT` error. Strategies compare values as
+their type: a number given as a string (`"28"`) matches a number strategy. Numbers are strict: a string is a number only if it is exactly a decimal number (`"28"`,
 `"-2.5"`), so `"28abc"`, `"1e3"` or `" 28"` never match a number strategy, whatever its condition.
 
 Strategies are matched as every FeatureHub SDK matches them (the FeatureHub rollout strategies specification,
@@ -182,11 +182,20 @@ checked against its conformance suite):
 
 * A condition with several values is true if the context's value satisfies it for **any** of them: `version
   GREATER 2.0.0, 3.0.0` matches `2.5.0`. `NOT_EQUALS` and `EXCLUDES` are the exception: they are true only if no value
-  matches, except for semantic versions, where one unequal value is enough.
-* Strings are compared as JavaScript compares them (by UTF-16 code unit, so `"B" < "a"`). Semantic versions compare
-  their first three parts as numbers (`1.10.0` is greater than `1.9.0`; a missing part is lower than any number,
-  and pre-release suffixes are not understood).
-* A boolean attribute is true only for `true` or the string `"true"`; `"TRUE"`, `"1"` and `"yes"` are false.
+  matches.
+* A list in the context matches if **any** of its elements does, except that `NOT_EQUALS` and `EXCLUDES` need
+  **every** element to: a user with the roles `admin` and `viewer` does not match `roles EXCLUDES admin`. An element
+  that is not of the strategy's type (`"abc"` for a number) is ignored, and a list with none left never matches.
+* Strings are compared as JavaScript compares them (by UTF-16 code unit, so `"B" < "a"`).
+* Numbers support `EQUALS`, `NOT_EQUALS` and the greater and less conditions, compared as `float64`s. The string
+  conditions (`INCLUDES`, `EXCLUDES`, `STARTS_WITH`, `ENDS_WITH` and `REGEX`) never match a number.
+* Semantic versions are [SemVer 2.0.0](https://semver.org), with an optional leading `v`, and a missing minor or
+  patch read as 0. `1.10.0` is greater than `1.9.0`, and a pre-release is lower than its release (`1.2.3-beta` < `1.2.3`).
+  `INCLUDES` and `EXCLUDES` take ranges as npm's `semver` package reads them: `^1.2`, `~1.2.3`, `>=1.0.0 <2.0.0`,
+  `1.x || >=3.0.0`, `1.2.3 - 2.3.4`. As there, a range includes a pre-release only if it names one of the same
+  version. A context value that is not a version never matches.
+* A boolean is `true`, `false`, or the string `"true"` or `"false"` in any case. Anything else, such as `"1"` or
+  `"yes"`, is not a boolean and never matches.
 * IP addresses are IPv4 only: a strategy's value is a block (`10.0.0.0/8`, `172.16.0.0/255.240.0.0`) or an address;
   the context's value may be an address or a block. An IPv6 address never matches.
 * A context value that is absent never matches, whatever the condition (`NOT_EQUALS` included), except that a date
@@ -520,8 +529,8 @@ answers every request with `500`. (The same applies to a provider fed by another
 * With `SendContext`, the evaluation context given to `Init` (OpenFeature's global context when the provider is
   registered) is sent as query parameters, added to any in the URL, and the server evaluates the features for it,
   as for a server-evaluated key.
-* The `ETag` of each response is sent back as `If-None-Match` for the same URL. Each poll starts the full interval
-  after the previous one finished, whether it succeeded or failed.
+* The `ETag` of each response is sent back as `If-None-Match` for the same URL, until the context changes.
+  Each poll starts the full interval after the previous one finished, whether it succeeded or failed.
 * A `4xx` response (other than `429`, as your server may rate-limit) stops the provider for good: it is stale if it already had
   features, otherwise a `PROVIDER_FATAL` error. Other errors are logged, and the next poll (or read, in passive
   mode) retries.
@@ -638,9 +647,10 @@ Setup using docker
 We have dockerfile which builds and runs the todo-server example, use below commands to setup
 ```
 1. docker build -t featurehub-go-sdk:v1 .
-2. docker run -p 8080:8080 featurehub-go-sdk:v1
+2. docker run -p 8099:8099 -e FEATUREHUB_EDGE_URL -e FEATUREHUB_CLIENT_API_KEY featurehub-go-sdk:v1
 ```
-It is primarily used in our e2e testing.
+It is primarily used in our e2e testing (`.github/workflows/e2e-tests.yaml`), which runs on each pull request once a
+core committer approves it.
 
 Further examples
 ----------------

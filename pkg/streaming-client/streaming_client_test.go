@@ -596,7 +596,7 @@ func TestStreamHTTPClientUsesTheCurrentDefaultTransport(t *testing.T) {
 			Body: io.NopCloser(strings.NewReader("mocked")), Request: r}, nil
 	})
 
-	resp, err := sseHTTPClient(core.DefaultSSEConnectTimeout, nil).Get("http://featurehub.example/features")
+	resp, err := sseHTTPClient(core.DefaultSSEConnectTimeout, nil, nil).Get("http://featurehub.example/features")
 	require.NoError(t, err)
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
