@@ -82,7 +82,7 @@ func newHarness(t *testing.T) *harness {
 
 	if snapshotURL := os.Getenv("FEATUREHUB_SNAPSHOT_URL"); snapshotURL != "" {
 		h.snapshot = true
-		h.provider = client.NewSnapshot(core.SnapshotOptions{URL: snapshotURL}).ActiveRest(max(h.interval, 5*time.Second))
+		h.provider = client.NewSnapshot(core.SnapshotOptions{URL: snapshotURL}).ActiveRest(h.snapshotInterval())
 	} else {
 		h.provider = client.New(edge, key)
 		if h.interval > 0 {
@@ -100,6 +100,14 @@ func newHarness(t *testing.T) *harness {
 	return h
 }
 
+// snapshotInterval is how often the harness polls the todo server's GET /features: as often as the todo server polls.
+func (h *harness) snapshotInterval() time.Duration {
+	if h.interval == 0 {
+		return core.MinPollingInterval
+	}
+	return h.interval
+}
+
 // awaitTimeout is how long a change may take to reach the harness's provider:
 func (h *harness) awaitTimeout() time.Duration {
 	if h.interval == 0 && !h.snapshot {
@@ -107,7 +115,7 @@ func (h *harness) awaitTimeout() time.Duration {
 	}
 	timeout := h.interval + 4*time.Second
 	if h.snapshot {
-		timeout += max(h.interval, 5*time.Second)
+		timeout += h.snapshotInterval()
 	}
 	return timeout
 }

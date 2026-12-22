@@ -15,6 +15,15 @@ RUN go mod download
 # CGO_ENABLED=0 ensures a statically linked binary, making it portable to the final scratch image
 RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o bin/todo-server ./examples/todo-server
 
+# The todo-server end-to-end tests (docker build --target e2e-tests), which run against a running todo server
+FROM builder AS e2e-builder
+RUN CGO_ENABLED=0 GOOS=linux go test -c -tags e2e -o bin/todo-server-tests ./examples/todo-server-tests
+
+FROM scratch AS e2e-tests
+COPY --from=e2e-builder /go/src/app/bin/todo-server-tests ./
+USER 65534:65534
+ENTRYPOINT ["/todo-server-tests", "-test.v"]
+
 FROM scratch
 
 COPY --from=builder /go/src/app/bin/todo-server ./
