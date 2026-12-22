@@ -10,9 +10,10 @@ import (
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
 	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
 	"github.com/launchdarkly/eventsource"
+	"github.com/sirupsen/logrus"
 )
 
-// handleStreamError is called by the eventsource library for connection errors: a connection or reconnection that
+// handleStreamError is called by the eventsource library for connection errors: a connection (the first too) that
 // failed (with the response's status, as a SubscriptionError), a read timeout, or the stream ending. It applies the
 // reconnect policy (core.ReconnectPolicy; the protocol's featurehub_edge.streaming.connection_errors):
 //   - a status the policy does not retry (by default a 4xx, 429 included: the SDK key or environment is rejected)
@@ -54,7 +55,11 @@ func (c *StreamingClient) handleStreamError(err error) eventsource.StreamErrorHa
 	afterStatus := subscriptionErr.Code != 0
 	serverRetry := time.Duration(c.serverRetry.Load())
 	delay := c.policy.Jittered(c.policy.Delay(attempt, afterStatus, serverRetry))
-	c.logger.WithError(err).WithField("attempt", attempt).WithField("delay", delay).Debug("Error from SSE stream, reconnecting")
+	level := logrus.DebugLevel
+	if attempt == 1 && c.repository != nil && !c.repository.IsReady() {
+		level = logrus.WarnLevel // the application has no features meanwhile
+	}
+	c.logger.WithError(err).WithField("attempt", attempt).WithField("delay", delay).Log(level, "Error from SSE stream, reconnecting")
 
 	// the library then waits its own delay, which is the server's retry: delay if it sent one (else zero)
 	wait := time.NewTimer(max(delay-serverRetry, 0))

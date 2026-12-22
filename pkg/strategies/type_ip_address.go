@@ -15,31 +15,27 @@ const TypeIPAddress = "IP_ADDRESS"
 // (172.16.0.0/255.240.0.0) form, or a single address (a /32); the supplied value is an address or a block, which is
 // in a block if its first and last addresses are. Addresses are dotted quads or the short long / class A / class B
 // forms, each part decimal, octal (leading 0) or hex (leading 0x). EQUALS and INCLUDES: any option's block contains
-// it; NOT_EQUALS and EXCLUDES: none does. Any other conditional, an invalid address or block, or IPv6, never
-// matches. It never returns an error.
+// it, whatever the others are; NOT_EQUALS and EXCLUDES: none does, and all are valid, as an address can't be said to be
+// outside a block that can't be read. Any other conditional, or an invalid or IPv6 supplied value, never matches. It
+// never returns an error.
 func IPAddress(conditional string, options []interface{}, value interface{}) (bool, error) {
 	first, last, err := parseSuppliedIP(JSToString(value))
 	if err != nil {
 		return false, nil
 	}
-	contains := func() (bool, bool) {
-		for _, option := range stringValues(options) {
-			block, err := parseNetmask(option)
-			if err != nil {
-				return false, false
-			}
-			if block.contains(first) && block.contains(last) {
-				return true, true
-			}
+	in, valid := false, true
+	for _, option := range stringValues(options) {
+		block, err := parseNetmask(option)
+		if err != nil {
+			valid = false
+		} else if block.contains(first) && block.contains(last) {
+			in = true
 		}
-		return false, true
 	}
 	switch conditional {
 	case ConditionalEquals, ConditionalIncludes:
-		in, valid := contains()
-		return valid && in, nil
+		return in, nil
 	case ConditionalNotEquals, ConditionalExcludes:
-		in, valid := contains()
 		return valid && !in, nil
 	}
 	return false, nil

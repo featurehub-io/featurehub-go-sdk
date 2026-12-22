@@ -102,8 +102,10 @@ when none is sent. The `Cache-Control` header is never read.
 
 OpenFeature calls the provider's `Init` when it is registered and `Shutdown` when it is replaced or OpenFeature is
 shut down. `Init` waits for the first features until its context is done (`SetProviderWithContextAndWait`), or for
-at most `WithWaitForData` if it is set; both cover connecting, even to a server that never answers. If they haven't arrived by then, it fails (the provider is in
-OpenFeature's `ERROR` state) and the provider emits `PROVIDER_READY` when they do. `SetProvider` (without waiting)
+at most `WithWaitForData` if it is set; both cover connecting, even to a server that never answers. If they haven't
+arrived by then, it fails (the provider is in OpenFeature's `ERROR` state), but the provider keeps trying, and emits
+`PROVIDER_READY` when they do: a server that is down when your application starts needs nothing from you. Without
+`WithWaitForData`, `SetProviderAndWait` waits for as long as the server is down. `SetProvider` (without waiting)
 initialises the provider in the background. A provider that has been shut down cannot be used again.
 
 ### Requesting Features
@@ -249,7 +251,7 @@ The provider emits OpenFeature events, which you can handle with `openfeature.Ad
 | Event | When |
 |---|---|
 | `PROVIDER_READY` | the first features have arrived (emitted by OpenFeature when `Init` succeeds, or by the provider if they arrive after `Init` gave up waiting) |
-| `PROVIDER_CONFIGURATION_CHANGED` | features have changed; `FlagChanges` has their keys (new, a new version, deleted, or renamed - both keys) |
+| `PROVIDER_CONFIGURATION_CHANGED` | features have changed; `FlagChanges` has their keys (new, deleted, renamed - both keys - or with another version, value, lock, strategy or type). The values another evaluation context gets from the server are not a change |
 | `PROVIDER_STALE` | the server asked the provider to stop (an `edge.stale` config event when streaming, a `236` status when polling), or the connection stopped for good after the first features arrived (see below): the features already received are still served, but will not be updated |
 | `PROVIDER_ERROR` (code `PROVIDER_FATAL`) | FeatureHub rejected the provider before it got any features (see below); the provider is in OpenFeature's `FATAL` state |
 
@@ -444,8 +446,8 @@ server-evaluated key) and `If-None-Match`. A snapshot provider's headers are `Sn
 Passive REST and polling on read
 --------------------------------
 
-When using passive REST polling (`PassiveRest`), every read of a known feature asks the provider to poll in the
-background. The poll only goes to the server once the cache has expired, so the features are refreshed whenever
+When using passive REST polling (`PassiveRest`), every read asks the provider to poll in the
+background, including one of a feature it doesn't have, or made before any have arrived. The poll only goes to the server once the cache has expired, so the features are refreshed whenever
 your application processes a request, without you managing polling.
 
 ```go

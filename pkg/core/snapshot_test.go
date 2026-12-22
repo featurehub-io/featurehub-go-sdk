@@ -134,7 +134,7 @@ func TestSameVersionWithANewValueReplacesTheFeature(t *testing.T) {
 	repository.ProcessFeature(&models.FeatureState{ID: "id-ling", Key: "ling", Type: models.TypeString, Value: "green", Version: 1, StrategyID: new("nz")})
 	value, _ := getString(repository, "ling")
 	assert.Equal(t, "green", *value)
-	assertNoEvent(t, config) // the version hasn't changed
+	assert.Equal(t, []string{"ling"}, (<-config.EventChannel()).FlagChanges, "a change, though the version is the same")
 
 	// the same feature again is not applied
 	repository.ProcessFeature(&models.FeatureState{ID: "id-ling", Key: "ling", Type: models.TypeString, Value: "green", Version: 1, StrategyID: new("nz")})
@@ -142,11 +142,13 @@ func TestSameVersionWithANewValueReplacesTheFeature(t *testing.T) {
 	repository.ProcessFeature(&models.FeatureState{ID: "id-ling", Key: "ling", Type: models.TypeString, Value: "red", Version: 0})
 	value, _ = getString(repository, "ling")
 	assert.Equal(t, "green", *value)
+	assertNoEvent(t, config)
 
 	// in a full set too: a same-version change is applied, an older version is not
 	repository.ProcessFeatures([]*models.FeatureState{{ID: "id-ling", Key: "ling", Type: models.TypeString, Value: "blue", Version: 1}})
 	value, _ = getString(repository, "ling")
 	assert.Equal(t, "blue", *value)
+	assert.Equal(t, []string{"ling"}, (<-config.EventChannel()).FlagChanges)
 	repository.ProcessFeatures([]*models.FeatureState{{ID: "id-ling", Key: "ling", Type: models.TypeString, Value: "red", Version: 0}})
 	value, _ = getString(repository, "ling")
 	assert.Equal(t, "blue", *value, "the newer feature held is kept")

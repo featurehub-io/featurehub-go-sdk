@@ -149,13 +149,13 @@ func TestPassiveRestDoesNotPollWhenClientIsNil(t *testing.T) {
 	})
 }
 
-func TestPassiveRestDoesNotPollForUnknownFeature(t *testing.T) {
+// a flag that isn't held may have been made since the last poll, and may be the only one the application reads:
+func TestPassiveRestPollsForAnUnknownFeature(t *testing.T) {
 	config, mockClient := passiveConfig(t, func(c *Config) { c.PassiveRest(time.Minute) })
 
-	config.BooleanEvaluation(context.Background(), "ormkorn", false, nil)
+	assert.Error(t, config.BooleanEvaluation(context.Background(), "ormkorn", false, nil).Error())
 
-	time.Sleep(50 * time.Millisecond)
-	assert.Equal(t, int32(0), mockClient.pollCalls.Load())
+	assert.Eventually(t, func() bool { return mockClient.pollCalls.Load() == 1 }, time.Second, time.Millisecond)
 }
 
 func TestEvaluationDoesNotPollForActiveRest(t *testing.T) {

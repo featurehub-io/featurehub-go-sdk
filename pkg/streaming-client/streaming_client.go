@@ -21,7 +21,7 @@ import (
 
 // StreamingClient implements the client interface by subscribing to server-side events:
 type StreamingClient struct {
-	events            chan eventsource.Event // events received from the SSE stream, closed when the stream ends
+	events            chan eventsource.Event // events received from the SSE stream (set by run), closed when the stream ends
 	config            *core.Config
 	fatalErrorHandler atomic.Pointer[interfaces.ErrorFunc] // if set with WithFatalErrorHandler, also told of errors that stop the client
 	isRunning         atomic.Bool
@@ -31,6 +31,7 @@ type StreamingClient struct {
 	// eventsource library watches the request context and, when it is cancelled, closes the stream (so it will
 	// not reconnect), aborts any connection or reconnect in progress, and closes the events channel.
 	cancelRequest context.CancelFunc
+	request       *http.Request   // the SSE request, sent by run
 	done          <-chan struct{} // closed when the request is cancelled (nil: never), ending a reconnect wait
 	logger        *logrus.Logger
 	repository    interfaces.InternalRepository
@@ -205,7 +206,8 @@ func New(config *core.Config, repository interfaces.InternalRepository) (*Stream
 	return NewStreamingClient(config, repository)
 }
 
-// NewStreamingClient prepares a new StreamingClient with given config:
+// NewStreamingClient prepares a new StreamingClient with given config. It makes no request: Connect starts the
+// connection.
 func NewStreamingClient(config *core.Config, repository interfaces.InternalRepository) (*StreamingClient, error) {
 
 	// Check for nil config:
@@ -235,9 +237,6 @@ func NewStreamingClient(config *core.Config, repository interfaces.InternalRepos
 			"FeatureHub may send nothing for that long, so quiet connections will time out and back off", core.QuietConnectionLimit)
 	}
 
-	// Report that we're starting:
-	logger.WithField("server_address", client.config.ServerAddress).Info("Subscribing to FeatureHub server")
-
 	// Prepare a custom HTTP request. Cancelling its context (see cancelRequest) shuts the stream down:
 	requestContext, cancelRequest := context.WithCancel(context.Background())
 	req, err := http.NewRequestWithContext(requestContext, "GET", config.FeaturesURL(), nil)
@@ -248,6 +247,7 @@ func NewStreamingClient(config *core.Config, repository interfaces.InternalRepos
 	}
 	client.cancelRequest = cancelRequest
 	client.done = requestContext.Done()
+	client.request = req
 	// the extra headers go with every connection and reconnection (the library reuses this request)
 	for name, value := range config.Headers() {
 		if !models.ProtocolHeader(name) { // x-featurehub and Last-Event-ID are the SDK's own
@@ -255,31 +255,34 @@ func NewStreamingClient(config *core.Config, repository interfaces.InternalRepos
 		}
 	}
 
-	// Subscribe to the stream. The read timeout means a dead connection is detected and reconnected (with the
-	// Last-Event-ID) rather than blocking forever. The reconnect policy's delay is waited in handleStreamError, so
-	// the library's own delay is zero (or the server's retry: delay, which handleStreamError allows for):
-	stream, err := eventsource.SubscribeWithRequestAndOptions(req,
-		eventsource.StreamOptionHTTPClient(sseHTTPClient(config.SSEConnectTimeout(), client.tracker, &client.eventID)),
-		eventsource.StreamOptionReadTimeout(config.SSEReadTimeout()),
-		eventsource.StreamOptionInitialRetry(0),
-		eventsource.StreamOptionErrorHandler(client.handleStreamError),
-		eventsource.StreamOptionLogger(eventsourceLogger{logger: client.logger}),
-	)
-	if err != nil {
-		// A status the reconnect policy does not retry (by default a 4xx: a rejected key or server address) stops
-		// the client, which is returned so that it stays stopped (Connect then returns ErrEdgeStopped with the
-		// reason). Any other error can be retried by connecting again:
-		if subscriptionErr, stop := client.stopStatus(err); stop {
-			client.stopForStatus(subscriptionErr)
-			return client, nil
-		}
-		cancelRequest()
-		client.logger.WithError(err).Error("Error subscribing to server")
-		return nil, err
-	}
-	client.events = stream.Events
-
 	return client, nil
+}
+
+// run subscribes to the stream, and then handles its events until it ends. The first connection is retried under the
+// reconnect policy as any other is (see handleStreamError), so an outage when the application starts is recovered from;
+// it is made here, on its own goroutine, so neither Connect nor Close waits for a server that doesn't answer.
+//
+// The read timeout means a dead connection is detected and reconnected (with the Last-Event-ID) rather than blocking
+// forever. The reconnect policy's delay is waited in handleStreamError, so the library's own delay is zero (or the
+// server's retry: delay, which handleStreamError allows for).
+func (c *StreamingClient) run() {
+	if c.request != nil {
+		stream, err := eventsource.SubscribeWithRequestAndOptions(c.request,
+			eventsource.StreamOptionHTTPClient(sseHTTPClient(c.config.SSEConnectTimeout(), c.tracker, &c.eventID)),
+			eventsource.StreamOptionReadTimeout(c.config.SSEReadTimeout()),
+			eventsource.StreamOptionInitialRetry(0),
+			eventsource.StreamOptionCanRetryFirstConnection(-1), // for as long as the policy does
+			eventsource.StreamOptionErrorHandler(c.handleStreamError),
+			eventsource.StreamOptionLogger(eventsourceLogger{logger: c.logger}),
+		)
+		if err != nil {
+			// the client has been stopped: closed, or by handleStreamError, which has reported it
+			c.logger.WithError(err).Debug("The streaming client stopped before it connected")
+			return
+		}
+		c.events = stream.Events
+	}
+	c.handleEvents()
 }
 
 // streaming client does not support server evaluated SSE
@@ -309,18 +312,18 @@ func (c *StreamingClient) reportServerStop(reason error, message string, details
 // Poll - does nothing, its only used for PassiveRest
 func (c *StreamingClient) Poll() error { return nil }
 
-// Start begins handling events from the streamer:
+// Connect starts the connection and the handling of its events, and waits for the first features if WaitForData is set:
 func (c *StreamingClient) Connect() {
 	if c.stopped.Load() {
 		c.logger.Warn("StreamingClient has been closed and cannot be restarted")
 		return
 	}
 
-	// Set the isRunning flag:
-	c.isRunning.Store(true)
-
-	// Handle incoming events:
-	go c.handleEvents()
+	// Connect, and handle incoming events (once: a client has one stream):
+	if c.isRunning.CompareAndSwap(false, true) {
+		c.logger.WithField("server_address", c.config.ServerAddress).Info("Subscribing to FeatureHub server")
+		go c.run()
+	}
 
 	// Block until we have some data:
 	if c.config.WaitForData != nil {

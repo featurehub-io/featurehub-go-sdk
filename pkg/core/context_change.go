@@ -88,7 +88,7 @@ func (c *Config) contextWait() time.Duration {
 //     and the edge client is asked for its features. It, and every resolution queued after it whatever its
 //     context, waits for the active context's features, up to contextWait (from when it started waiting). If they
 //     have not arrived by then, it is PROVIDER_NOT_READY; the next resolution for that context waits again,
-//     without asking the source again, and one for yet another context starts a new change.
+//     without asking the source again (but for passive polling's usual refresh), and one for yet another context starts a new change.
 //   - Once the source has stopped for good, nothing can be fetched: a change only records the context, and only
 //     the context the features held belong to resolves; any other is PROVIDER_NOT_READY.
 //
@@ -119,6 +119,8 @@ func (c *Config) awaitContext(ctx context.Context, repository *ClientFeatureHubR
 		if !stopped {
 			client.ContextChange(header)
 		}
+	} else if !stopped {
+		c.pollIfPassive() // its request may have failed, and nothing else asks again (at most once an interval)
 	}
 
 	ticker := time.NewTicker(stopCheckInterval)

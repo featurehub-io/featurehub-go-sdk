@@ -179,6 +179,7 @@ func (c *Config) waitForContext(ctx context.Context, start time.Time, header str
 			if client := c.currentEdgeClient(); client == nil || client.Stopped() {
 				return general("can't be fetched: the source has stopped")
 			}
+			c.pollIfPassive()
 		}
 	}
 }
@@ -243,6 +244,7 @@ func (c *Config) waitForData(ctx context.Context, start time.Time) error {
 			if err := c.edgeStopped(); err != nil {
 				return initError(err)
 			}
+			c.pollIfPassive() // OpenFeature answers reads itself during Init, so they can't ask again after a failure
 		}
 	}
 }
@@ -514,8 +516,8 @@ func (r resolution) mismatch(flag string, why string, kind string) openfeature.P
 // The reason is TARGETING_MATCH (with the strategy's id as the variant) when a strategy supplied the value, or SPLIT
 // for a percentage strategy matched here; otherwise STATIC. A nil value (no value set) returns the default value,
 // with the reason DISABLED (and the strategy that matched, if any, as the variant). The flag metadata is the
-// feature's properties, with featureVersion and featureType. Evaluating a known feature asks the edge client to
-// poll in passive REST mode. It takes no lock (see "Feature reads take no lock" in CLAUDE.md).
+// feature's properties, with featureVersion and featureType. Every evaluation (of an unknown key too, or while there
+// are no features) asks the edge client to poll in passive REST mode. It takes no lock (see "Feature reads take no lock" in CLAUDE.md).
 func (c *Config) resolve(ctx context.Context, flag string, flatCtx openfeature.FlattenedContext, featureType models.FeatureValueType) resolution {
 	repository := c.repo()
 	switch {
@@ -524,6 +526,7 @@ func (c *Config) resolve(ctx context.Context, flag string, flatCtx openfeature.F
 	case c.failed.Load():
 		return failure(openfeature.NewProviderFatalResolutionError("FeatureHub rejected this API key, or the environment no longer exists."), nil)
 	case !repository.IsReady():
+		c.pollIfPassive()
 		return failure(openfeature.NewProviderNotReadyResolutionError("FeatureHub provider has not completed initialization."), nil)
 	}
 
@@ -554,11 +557,11 @@ func (c *Config) resolve(ctx context.Context, flag string, flatCtx openfeature.F
 		}
 	}
 
+	c.pollIfPassive() // for a flag that isn't held too: it may be new
 	feature, matched, value, _ := repository.GetFeature(ctx, flag)
 	if feature == nil {
 		return failure(openfeature.NewFlagNotFoundResolutionError(fmt.Sprintf("Flag '%s' was not found in this FeatureHub environment.", flag)), nil)
 	}
-	c.pollIfPassive()
 	if feature.Type != featureType {
 		return failure(openfeature.NewTypeMismatchResolutionError(
 			fmt.Sprintf("Flag '%s' is of type %s and cannot be resolved as %s.", flag, feature.Type, featureType)), feature)

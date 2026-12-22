@@ -314,8 +314,7 @@ func (r *ClientFeatureHubRepository) ProcessFeature(feature *models.FeatureState
 
 // storeFeature applies a single feature update under featuresMutex. Features are matched by ID, so a feature
 // whose key has changed replaces the one under its old key (unless that one is newer). It returns the keys that
-// changed (see changedVersion: the new key, and the old one if the key has changed) and whether the update was
-// applied:
+// changed (the new key, and the old one if the key has changed) and whether the update was applied:
 func (r *ClientFeatureHubRepository) storeFeature(feature *models.FeatureState) ([]string, bool) {
 	r.featuresMutex.Lock()
 	defer r.featuresMutex.Unlock()
@@ -346,16 +345,13 @@ func (r *ClientFeatureHubRepository) storeFeature(feature *models.FeatureState) 
 	r.logger.WithField("key", feature.Key).Debug("Received a new feature from server")
 	features[feature.Key] = feature
 	r.publish(features)
-
-	if changedVersion(held, feature) {
-		changed = append(changed, feature.Key)
-	}
-	return changed, true
+	return append(changed, feature.Key), true
 }
 
 // replaces reports whether incoming replaces held (the feature with its key, or nil): unless held has a higher
-// version, or the same version and the same value, v, id and type. A feature at the same version can still differ,
-// as a server-evaluated feature's value and v change without a new version when the context changes.
+// version, or the same version and the same value, lock, v, id and type. A feature at the same version can still differ,
+// as a server-evaluated feature's value and v change without a new version when the context changes, or when a date
+// strategy starts to match.
 func replaces(held, incoming *models.FeatureState) bool {
 	if held == nil {
 		return true
@@ -365,6 +361,7 @@ func replaces(held, incoming *models.FeatureState) bool {
 	}
 	return held.Version != incoming.Version ||
 		!reflect.DeepEqual(held.Value, incoming.Value) ||
+		held.Locked != incoming.Locked ||
 		!sameStrategyID(held.StrategyID, incoming.StrategyID) ||
 		held.ID != incoming.ID ||
 		held.Type != incoming.Type
@@ -374,8 +371,9 @@ func sameStrategyID(a, b *string) bool {
 	return (a == nil && b == nil) || (a != nil && b != nil && *a == *b)
 }
 
-// changedVersion reports whether replacing held (or nil) with incoming is a change to report: a new feature (one
-// with another id included), or a new version. A same-version replacement (a new context's value) is not.
+// changedVersion reports whether replacing held (or nil) with incoming is a change to report when incoming is for
+// another context: a new feature (one with another id included), or a new version. Another value at the same version is
+// only the new context's.
 func changedVersion(held, incoming *models.FeatureState) bool {
 	return held == nil || held.ID != incoming.ID || held.Version != incoming.Version
 }
@@ -384,8 +382,9 @@ func changedVersion(held, incoming *models.FeatureState) bool {
 // feature replaces the one with its key by the update rule (see replaces), and features not in the set are
 // removed. One with a held feature's key and another id is another feature (the held one was deleted, and its key
 // used again, from a low version), so it replaces the held one whatever the versions. (Not so for a single feature,
-// which may be a late update to the old one: ProcessFeature.) The keys that changed are those that are new, have a
-// new version, or are no longer there:
+// which may be a late update to the old one: ProcessFeature.) The keys that changed are those of the features that were
+// replaced, are new, or are no longer there; but where the features are for another context than those held, one
+// replaced at the same version is not a change (see changedVersion).
 //
 // The features are not known to belong to any context: an edge client that sends the context gives its features
 // to ProcessFeaturesForContext instead.
@@ -402,6 +401,8 @@ func (r *ClientFeatureHubRepository) ProcessFeaturesForContext(header string, fe
 
 func (r *ClientFeatureHubRepository) processFeatures(context string, forContext bool, features []*models.FeatureState) {
 	r.featuresMutex.Lock()
+	heldContext, heldKnown := r.featuresContext()
+	contextChanged := forContext && heldKnown && heldContext != context
 	oldFeatures := r.featureMap()
 	newFeatures := make(map[string]*models.FeatureState, len(features))
 	changed := make([]string, 0)
@@ -413,7 +414,7 @@ func (r *ClientFeatureHubRepository) processFeatures(context string, forContext 
 			continue
 		}
 		newFeatures[f.Key] = f
-		if changedVersion(held, f) {
+		if !contextChanged || changedVersion(held, f) {
 			changed = append(changed, f.Key)
 		}
 	}
@@ -452,14 +453,19 @@ func (r *ClientFeatureHubRepository) ProcessDeleteFeature(feature *models.Featur
 	}
 }
 
-// deleteFeature removes the feature with the same ID (the key doesn't matter) under featuresMutex, and returns
-// the key it was stored under, or "" if there was none:
+// deleteFeature removes a feature under featuresMutex, and returns the key it was stored under, or "" if there was
+// none. It is the feature with the same ID (whatever its key), so a late delete never removes another made since with the
+// same key; only if either has no ID is it the one with the same key:
 func (r *ClientFeatureHubRepository) deleteFeature(feature *models.FeatureState) string {
 	r.featuresMutex.Lock()
 	defer r.featuresMutex.Unlock()
 
 	for _, findFeature := range r.featureMap() {
-		if findFeature.ID == feature.ID {
+		same := findFeature.ID == feature.ID
+		if findFeature.ID == "" || feature.ID == "" {
+			same = findFeature.Key == feature.Key
+		}
+		if same {
 			r.logger.WithField("key", findFeature.Key).Debug("Deleted a feature")
 			features := r.copyFeatures()
 			delete(features, findFeature.Key)

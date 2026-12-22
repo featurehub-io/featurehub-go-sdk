@@ -192,9 +192,11 @@ type repoState struct {
 	repository *ClientFeatureHubRepository
 }
 
-// pollIfPassive is called when the provider evaluates a known feature. In passive REST mode it asks the edge client to poll,
-// which it only does once the cache has expired, so the features stay fresh without the host polling. It runs on
-// its own goroutine, so a feature read never waits for edgeMu.
+// pollIfPassive is called for each evaluation, of an unknown key too, and while there are no features (or none for the
+// evaluation's context): nothing else would ask again after a failed request. In passive REST mode it asks the edge
+// client to poll, which it only does once the cache has expired (after a failure too), so the features stay fresh
+// without the host polling. It runs on its own goroutine, so a feature read never waits for edgeMu. A failure is only
+// logged: the features held are used.
 func (c *Config) pollIfPassive() {
 	// a lock-free fast path, so reads outside passive mode never take edgeMu; passiveEdgeClient checks again under
 	// the lock, as the edge type may change in between
@@ -203,7 +205,10 @@ func (c *Config) pollIfPassive() {
 	}
 	go func() {
 		if client := c.passiveEdgeClient(); client != nil {
-			client.Poll() //nolint:errcheck
+			// (a client that has stopped has said why, and would fail on every read)
+			if err := client.Poll(); err != nil && !client.Stopped() {
+				c.Logger.WithError(err).Warn("could not refresh the features, so those held are used")
+			}
 		}
 	}()
 }

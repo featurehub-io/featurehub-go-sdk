@@ -113,7 +113,7 @@ func (c *FeatureHubPollingClient) Connect() {
 
 // Poll triggers an immediate poll, respecting active/passive semantics (and an interval of 0, which polls once):
 //   - Active: no-op if a timer is already pending or a poll is in flight.
-//   - Passive: no-op if the cache has not yet expired.
+//   - Passive: no-op if the cache has not yet expired, or a poll is in flight.
 func (c *FeatureHubPollingClient) Poll() error {
 	c.mu.Lock()
 
@@ -134,10 +134,14 @@ func (c *FeatureHubPollingClient) Poll() error {
 		return nil
 	}
 
-	// Passive: cache is still fresh.
-	if !c.active && time.Now().Before(c.whenPollingCacheExpires) {
-		c.mu.Unlock()
-		return nil
+	// Passive: the cache is still fresh, or a poll in flight will refresh it. Otherwise the interval is taken by this
+	// poll at once (it sets the expiry again when it finishes), so many reads together make one request.
+	if !c.active {
+		if c.polling.Busy() || time.Now().Before(c.whenPollingCacheExpires) {
+			c.mu.Unlock()
+			return nil
+		}
+		c.whenPollingCacheExpires = time.Now().Add(c.polling.Frequency())
 	}
 
 	c.mu.Unlock()

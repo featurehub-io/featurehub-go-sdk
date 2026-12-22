@@ -96,10 +96,12 @@ func TestStreamingClient(t *testing.T) {
 		WaitForData:   &timeout,
 	}
 
-	// Attempt to make a new client (config has a non-existent hostname):
+	// Making a client doesn't connect it, so a hostname that doesn't exist is not an error yet:
 	client, err := NewStreamingClient(config, core.NewClientFeatureHubRepository(logger))
-	assert.Error(t, err)
+	require.NoError(t, err)
 	assert.Implements(t, new(interfaces.EdgeClient), client)
+	assert.False(t, client.Stopped())
+	client.Close()
 }
 
 func TestCloseSetsFlagsAndClosesChannels(t *testing.T) {
@@ -166,19 +168,22 @@ func TestStreamErrorReconnectsUntilClosed(t *testing.T) {
 
 func TestCloseStopsRealStream(t *testing.T) {
 	server := &sseServer{}
+	opened, released := make(chan struct{}), make(chan struct{})
 	ts := server.start(t, func(connection int, w http.ResponseWriter, f http.Flusher, r *http.Request) {
+		close(opened)
 		<-r.Context().Done()
+		close(released)
 	})
 
 	client, _ := newSSETestClient(t, ts.URL, nil)
-	require.Eventually(t, func() bool { return len(server.connections()) == 1 }, 2*time.Second, 10*time.Millisecond)
+	client.Connect() // a second Connect doesn't open a second stream
+	<-opened
 
 	client.Close()
 
-	// The library closes its events channel once the stream has stopped and the connection is released:
 	select {
-	case _, ok := <-client.events:
-		assert.False(t, ok, "Events channel should be closed")
+	case <-released:
+		assert.Len(t, server.connections(), 1)
 	case <-time.After(2 * time.Second):
 		t.Fatal("the eventsource stream did not stop after Close")
 	}
@@ -416,7 +421,7 @@ func TestEdgeStaleStopsClientPermanently(t *testing.T) {
 	assert.True(t, client.handleStreamError(eventsource.ErrReadTimeout).CloseNow, "and it must not reconnect")
 }
 
-func TestFirstConnectionRejectedReturnsStoppedClient(t *testing.T) {
+func TestFirstConnectionRejectedStopsTheClient(t *testing.T) {
 	for _, status := range []int{http.StatusUnauthorized, http.StatusNotFound} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			server := &sseServer{status: func(connection int) int { return status }}
@@ -430,11 +435,11 @@ func TestFirstConnectionRejectedReturnsStoppedClient(t *testing.T) {
 			require.NoError(t, config.SetRepository(repo))
 
 			client, err := NewStreamingClient(config, repo)
-			require.NoError(t, err, "a client that must never connect is returned, stopped, so it stays stopped")
-			require.NotNil(t, client)
-			assert.True(t, client.Stopped())
-
+			require.NoError(t, err)
 			client.Connect()
+			require.Eventually(t, client.Stopped, 2*time.Second, 5*time.Millisecond)
+
+			client.Connect() // it stays stopped
 			assert.False(t, client.isRunning.Load())
 			assert.Len(t, server.connections(), 1)
 
@@ -449,19 +454,39 @@ func TestFirstConnectionRejectedReturnsStoppedClient(t *testing.T) {
 	}
 }
 
-func TestFirstConnectionServerErrorReturnsError(t *testing.T) {
-	server := &sseServer{status: func(connection int) int { return http.StatusServiceUnavailable }}
-	ts := server.start(t, func(connection int, w http.ResponseWriter, f http.Flusher, r *http.Request) {})
+func TestFirstConnectionServerErrorIsRetried(t *testing.T) {
+	policy := core.DefaultReconnectPolicy()
+	policy.StatusDelay = 10 * time.Millisecond
+	start := func(t *testing.T, failures, maxAttempts int) (*sseServer, *StreamingClient, *core.ClientFeatureHubRepository) {
+		server := &sseServer{status: func(connection int) int {
+			if connection <= failures {
+				return http.StatusServiceUnavailable
+			}
+			return http.StatusOK
+		}}
+		ts := server.start(t, func(connection int, w http.ResponseWriter, f http.Flusher, r *http.Request) {
+			_, _ = fmt.Fprint(w, "event: features\ndata: [{\"id\":\"1\",\"key\":\"fiona\",\"type\":\"BOOLEAN\",\"value\":true,\"version\":1}]\n\n")
+			f.Flush()
+			<-r.Context().Done()
+		})
+		client, repo := newSSETestClient(t, ts.URL, func(config *core.Config) {
+			policy.MaxAttempts = maxAttempts
+			config.WithReconnectPolicy(policy)
+		})
+		return server, client, repo
+	}
 
-	config := core.NewConfig(ts.URL, "default/env/*key", nil)
-	config.Logger.SetOutput(new(bytes.Buffer))
-	repo := core.NewClientFeatureHubRepository(config.Logger)
-	require.NoError(t, config.SetRepository(repo))
-
-	// a temporary error can be retried by connecting again, so no client is kept
-	client, err := NewStreamingClient(config, repo)
-	assert.Error(t, err)
-	assert.Nil(t, client)
+	t.Run("until it connects", func(t *testing.T) {
+		_, client, repo := start(t, 3, 0)
+		assert.Eventually(t, func() bool { return boolFeature(repo, "fiona") }, 2*time.Second, 5*time.Millisecond)
+		assert.False(t, client.Stopped())
+	})
+	t.Run("up to MaxAttempts", func(t *testing.T) {
+		server, client, _ := start(t, 100, 2)
+		require.Eventually(t, client.Stopped, 2*time.Second, 5*time.Millisecond)
+		assert.ErrorIs(t, client.StopReason(), errors.ErrReconnectGaveUp)
+		assert.Len(t, server.connections(), 3)
+	})
 }
 
 func TestDefaultFatalErrorHandlerOnlyLogs(t *testing.T) {
