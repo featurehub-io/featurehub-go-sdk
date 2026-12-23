@@ -78,13 +78,19 @@ func TestPollingSendsEveryKeyAndHoldsEveryEnvironmentsFeatures(t *testing.T) {
 }
 
 // A server address with a query: the path goes before it, and it comes first, unchanged, with the SDK's own parameters
-// once each (the protocol's request-urls check).
+// once each (the protocol's request-urls check, and its escapes: they are sent byte for byte).
 func TestAServerAddressWithAQuery(t *testing.T) {
 	const features = `[{"id":"1","key":"pastry","version":1,"type":"STRING","value":"kwong"}]`
 	server, requests := newRecordingEdge(t, `[{"id":"ling","features":`+features+`}]`, features)
-	const own = "?tenant=omu%20co&z=1&a=2&Shop=a%2Fb+c&empty="
-	for _, address := range []string{"/edge/" + own, "/edge" + own, "/edge/" + own + "&sdk_version=1&contextSha=x&apiKey=other&xfeaturehub=y"} {
-		t.Run(address, func(t *testing.T) {
+	type address struct{ given, own string }
+	var addresses []address
+	for _, own := range []string{"?tenant=omu%20co&z=1&a=2&Shop=a%2Fb+c&empty=", "?t=%7e%7E%41%2d%e0+x%20&flag&t=2"} {
+		addresses = append(addresses, address{"/edge/" + own, own}, address{"/edge" + own, own},
+			address{"/edge/" + own + "&sdk_version=1&contextSha=x&apiKey=other&xfeaturehub=y", own})
+	}
+	for _, test := range addresses {
+		t.Run(test.given, func(t *testing.T) {
+			address, own := test.given, test.own
 			started(t, New(server.URL+address, "default/ling/key*1").ActiveRest(0))
 			assert.Equal(t, "/edge/features"+own+"&apiKey=default%2Fling%2Fkey*1&contextSha=0&sdk_version=2", (<-requests).uri)
 

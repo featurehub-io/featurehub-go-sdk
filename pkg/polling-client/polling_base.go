@@ -269,7 +269,7 @@ func (b *PollingBase) pollFor(header, shaHeader, etag string, extraHeaders map[s
 	pollURL := b.url
 	params := models.EdgeParameters(shaHeader)
 	for i := 0; i+1 < len(params); i += 2 {
-		pollURL += "&" + models.EncodeURIComponent(params[i]) + "=" + models.EncodeURIComponent(params[i+1])
+		pollURL += "&" + models.EncodeQueryComponent(params[i]) + "=" + models.EncodeQueryComponent(params[i+1])
 	}
 
 	req, err := http.NewRequest(http.MethodGet, pollURL, nil)

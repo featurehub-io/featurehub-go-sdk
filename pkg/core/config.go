@@ -849,7 +849,7 @@ func (c *Config) PollingFeaturesURL() string {
 	host := models.NewEdgeHost(c.ServerAddress)
 	// encoded as the JavaScript and Dart SDKs do, so they all send the same URL (default%2Fenv%2Fkey*abc)
 	for _, key := range append([]string{c.SDKKey}, c.additionalSDKKeys...) {
-		host.Query = append(host.Query, "apiKey="+models.EncodeURIComponent(key))
+		host.Query = append(host.Query, "apiKey="+models.EncodeQueryComponent(key))
 	}
 	return host.URL("/features")
 }

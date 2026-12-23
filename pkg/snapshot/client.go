@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -68,7 +69,12 @@ func NewClient(config *core.Config, repository interfaces.InternalRepository) (*
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	parsed, err := url.Parse(config.Snapshot.URL)
+	// a fragment is never sent, and the query's invalid characters are encoded, as url.Parse refuses some
+	snapshotURL, _, _ := strings.Cut(config.Snapshot.URL, "#")
+	if base, query, ok := strings.Cut(snapshotURL, "?"); ok {
+		snapshotURL = base + "?" + models.CleanQuery(query)
+	}
+	parsed, err := url.Parse(snapshotURL)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return nil, errors.NewErrBadConfig(fmt.Sprintf("invalid snapshot URL %q", config.Snapshot.URL))
 	}
@@ -213,7 +219,9 @@ func (c *Client) scheduleNext() {
 }
 
 // RequestURL is the URL requested: the snapshot URL, with the context's attributes as query parameters if
-// SendContext is set and there are any (each replacing a parameter of the same name in the URL; userkey first).
+// SendContext is set and there are any (the snapshot protocol's client.request.url_construction). They are sorted by
+// name, after the URL's own parameters, and each replaces a parameter of the same name in the URL. Every FeatureHub SDK
+// builds the same URL, so a cache in front of the snapshot server keeps one copy.
 func (c *Client) RequestURL() string {
 	requestURL, _ := c.requestFor()
 	return requestURL
@@ -231,34 +239,23 @@ func (c *Client) requestFor() (string, string) {
 
 // requestURLFor is the URL to request for a context's attributes (see RequestURL):
 func (c *Client) requestURLFor(attributes map[string][]string) string {
-	if len(attributes) == 0 {
+	names := make(map[string]string, len(attributes)) // encoded name to name
+	for name, values := range attributes {
+		if len(values) > 0 {
+			names[models.EncodeQueryComponent(name)] = name
+		}
+	}
+	if len(names) == 0 {
 		return c.url.String()
 	}
 
-	existing := c.url.Query()
-	for name := range attributes {
-		existing.Del(name)
-	}
-	names := make([]string, 0, len(attributes))
-	for name := range attributes {
-		names = append(names, name)
-	}
-	slices.SortFunc(names, func(a, b string) int {
-		switch {
-		case a == "userkey":
-			return -1
-		case b == "userkey":
-			return 1
-		}
-		return strings.Compare(a, b)
+	parts := models.QueryWithout(c.url.RawQuery, func(name string) bool {
+		_, replaced := attributes[name]
+		return replaced
 	})
-	parts := make([]string, 0, len(names)+1)
-	if encoded := existing.Encode(); encoded != "" {
-		parts = append(parts, encoded)
-	}
-	for _, name := range names {
-		for _, value := range attributes[name] {
-			parts = append(parts, url.QueryEscape(name)+"="+url.QueryEscape(value))
+	for _, encoded := range slices.Sorted(maps.Keys(names)) {
+		for _, value := range attributes[names[encoded]] {
+			parts = append(parts, encoded+"="+models.EncodeQueryComponent(value))
 		}
 	}
 	withContext := *c.url

@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"reflect"
 	"strconv"
 	"time"
@@ -210,9 +209,9 @@ func New(host, apiKey string, options ...Option) (*FeatureUpdater, error) {
 }
 
 // URL is where an update of featureKey is sent: <host>/features/<apiKey>/<featureKey>, the API key as it is (its
-// "/" separators are path separators) and the feature key escaped as a path segment.
+// "/" separators are path separators) and the feature key encoded as one path segment.
 func (u *FeatureUpdater) URL(featureKey string) string {
-	return u.host.URL("/features/" + u.apiKey + "/" + url.PathEscape(featureKey))
+	return u.host.URL("/features/" + u.apiKey + "/" + models.EncodeURIComponent(featureKey))
 }
 
 // Update sends a change to featureKey, and returns what Edge answered. It never returns an error for an HTTP status

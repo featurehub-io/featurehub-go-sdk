@@ -142,8 +142,8 @@ func TestSnapshotRequestURLWithContext(t *testing.T) {
 	}
 	require.NoError(t, provider.init(t, "fred", map[string]any{"country": "nz", "tags": []string{"a", "b"}}))
 
-	assert.Equal(t, "https://my.app/api/features?app=web&userkey=fred&country=nz&tags=a&tags=b", provider.edge().RequestURL(),
-		"the URL's parameters, then the context (userkey first), replacing a parameter of the same name")
+	assert.Equal(t, "https://my.app/api/features?app=web&country=nz&tags=a&tags=b&userkey=fred", provider.edge().RequestURL(),
+		"the URL's parameters, then the context sorted by name, replacing a parameter of the same name")
 }
 
 // unconnected is a client whose Connect does nothing:
