@@ -70,6 +70,9 @@ var outageModes = map[string]func(url string) *core.Config{
 	"passive snapshot": func(url string) *core.Config {
 		return NewSnapshot(core.SnapshotOptions{URL: url + "/snapshot"}).PassiveRest(outageInterval)
 	},
+	"passive snapshot, sending the context": func(url string) *core.Config {
+		return NewSnapshot(core.SnapshotOptions{URL: url + "/snapshot", SendContext: true}).PassiveRest(outageInterval)
+	},
 }
 
 // The protocol's ready-after-timeout check (providers.initialisation.after_a_timeout), through OpenFeature: a server

@@ -44,6 +44,7 @@ type FeatureHubPollingClient struct {
 	mu                      sync.Mutex
 	startable               bool
 	active                  bool
+	connected               bool // Connect has been called
 	currentTimer            *time.Timer
 	whenPollingCacheExpires time.Time
 	once                    bool  // the interval is 0: poll once, and never again (whatever a pollInterval says)
@@ -99,9 +100,15 @@ func (c *FeatureHubPollingClient) Connect() {
 		c.mu.Unlock()
 		return
 	}
+	// The first Connect only polls if nothing else has: a context change, or a read, may have got in first
+	seen := 0
+	if c.connected {
+		seen = c.finishedPolls()
+	}
+	c.connected = true
 	c.mu.Unlock()
 
-	c.pollFunc(nil, nil)
+	c.pollAfter(seen, nil, nil)
 
 	if c.config.WaitForData != nil {
 		deadline := time.Now().Add(*c.config.WaitForData)
@@ -143,10 +150,11 @@ func (c *FeatureHubPollingClient) Poll() error {
 		}
 		c.whenPollingCacheExpires = time.Now().Add(c.polling.Frequency())
 	}
+	seen := c.finishedPolls()
 
 	c.mu.Unlock()
 
-	go c.pollFunc(nil, nil)
+	go c.pollAfter(seen, nil, nil)
 	return nil
 }
 
@@ -162,18 +170,18 @@ func (c *FeatureHubPollingClient) ContextChange(header string) {
 	if c.context == nil || *c.context != header {
 		c.context, c.contextLoaded = &header, false
 	}
-	loaded, startable := c.contextLoaded, c.startable
 	c.mu.Unlock()
-	if loaded {
-		return
-	}
+	c.polling.AttributeHeader(header) // (changes nothing for the current header)
 
-	c.polling.AttributeHeader(header)
-	if !startable {
-		return
+	// counted after the header is set, so only a poll for this context can finish after it, and before contextLoaded is
+	// read, so a poll that finishes in between is seen by one or the other
+	seen := c.finishedPolls()
+	c.mu.Lock()
+	wanted := c.startable && !c.contextLoaded
+	c.mu.Unlock()
+	if wanted {
+		go c.pollAfter(seen, nil, nil)
 	}
-
-	go c.pollFunc(nil, nil)
 }
 
 // Stopped reports whether the client has stopped for good: it was closed, the server told it to stop (236),
@@ -238,14 +246,40 @@ func isFatalStatus(status int) bool {
 	return status >= 400 && status < 500
 }
 
+// sharedPolling is a polling service whose callers can share a poll that has just finished (see PollingBase.PollAfter).
+// A replaced PollingServiceProvider's may not be one: its callers only share a poll in flight.
+type sharedPolling interface {
+	Finished() int
+	PollAfter(seen int) (bool, error)
+}
+
+// finishedPolls is how many polls have finished, to give to pollAfter:
+func (c *FeatureHubPollingClient) finishedPolls() int {
+	if shared, ok := c.polling.(sharedPolling); ok {
+		return shared.Finished()
+	}
+	return 0
+}
+
 // pollFunc performs one poll cycle and schedules the next one if appropriate.
 // resolve/reject are optional callbacks for callers that need notification.
 func (c *FeatureHubPollingClient) pollFunc(resolve func(), reject func(error)) {
-	// Capture whether the poll was already busy before we start; busy polls coalesce
-	// inside PollingBase.Poll() and we only want to schedule the next poll once.
-	pollingBusy := c.polling.Busy()
+	c.pollAfter(c.finishedPolls(), resolve, reject)
+}
 
-	err := c.polling.Poll()
+// pollAfter is pollFunc, sharing the result of any poll that has finished since seen had:
+func (c *FeatureHubPollingClient) pollAfter(seen int, resolve func(), reject func(error)) {
+	// Only the caller that made the request schedules the next poll, not those that shared it.
+	var pollingBusy bool
+	var err error
+	if shared, ok := c.polling.(sharedPolling); ok {
+		var made bool
+		made, err = shared.PollAfter(seen)
+		pollingBusy = !made
+	} else {
+		pollingBusy = c.polling.Busy()
+		err = c.polling.Poll()
+	}
 	if err != nil {
 		if httpErr, ok := errors.AsType[*HTTPError](err); ok && isFatalStatus(httpErr.StatusCode) {
 			// Fatal: the API key is invalid or not found, or the server address is wrong — stop polling for good.
@@ -348,9 +382,10 @@ func (c *FeatureHubPollingClient) scheduleNextPoll(
 		c.currentTimer = timer
 	} else if !c.active {
 		c.mu.Lock()
-		c.whenPollingCacheExpires = time.Now().Add(frequency)
+		expires := time.Now().Add(frequency)
+		c.whenPollingCacheExpires = expires
 		c.mu.Unlock()
-		c.logger.WithField("expires", c.whenPollingCacheExpires).Trace("Passive poll: cache expiry set")
+		c.logger.WithField("expires", expires).Trace("Passive poll: cache expiry set")
 	}
 }
 

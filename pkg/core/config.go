@@ -87,7 +87,8 @@ type SnapshotOptions struct {
 	// URL is the snapshot server's endpoint, which may already have query parameters.
 	URL string
 	// SendContext sends the evaluation context given to Init as query parameters, so the server evaluates the
-	// features for it (the context of each evaluation is then not used). Otherwise no context is sent, the server
+	// features for it. The provider is then for one user and one context, never more, as with a server-evaluated key.
+	// Otherwise no context is sent, the server
 	// must serve the features with their strategies (snapshot.WithStrategiesWithoutContext), and they are evaluated here for
 	// each evaluation's context.
 	SendContext bool
@@ -380,8 +381,8 @@ func (c *Config) stopError(client interfaces.EdgeClient) error {
 	return errors.NewErrEdgeStopped(reason)
 }
 
-func (c *Config) connect(header *string) error {
-	client, err := c.edgeClientFor(header)
+func (c *Config) connect(header *string, attributes map[string][]string) error {
+	client, err := c.edgeClientFor(header, attributes)
 	if client == nil || err != nil {
 		return err
 	}
@@ -404,12 +405,15 @@ func (c *Config) connect(header *string) error {
 // edgeClientFor returns a new edge client that needs connecting, or nil if there is already a client (which is
 // sent the header). It returns ErrEdgeStopped if the client has stopped. Streaming(), ActiveRest() and
 // PassiveRest() discard the client, so the next connect makes a new one:
-func (c *Config) edgeClientFor(header *string) (interfaces.EdgeClient, error) {
+func (c *Config) edgeClientFor(header *string, attributes map[string][]string) (interfaces.EdgeClient, error) {
 	c.edgeMu.Lock()
 	defer c.edgeMu.Unlock()
 
 	if c.closed.Load() {
 		return nil, errors.NewErrConfigClosed()
+	}
+	if header != nil {
+		c.setActiveContext(*header, attributes)
 	}
 
 	// An existing edge client is already connected, so it is not connected again. One that has stopped for good

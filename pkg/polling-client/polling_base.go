@@ -78,6 +78,8 @@ type PollingBase struct {
 	busy                    bool
 	awaitingFirstPollResult bool
 	waiters                 []chan error
+	finished                int   // how many polls have finished, whatever they came to (see PollAfter)
+	lastErr                 error // what the last of them came to
 }
 
 var _ PollingService = (*PollingBase)(nil)
@@ -177,18 +179,44 @@ func (b *PollingBase) Stop() {
 // Poll performs a single HTTP GET poll. If a poll is already in flight, the caller
 // blocks and receives the same result when the in-flight request completes.
 func (b *PollingBase) Poll() error {
+	_, err := b.poll(nil)
+	return err
+}
+
+// Finished is how many polls have finished, for PollAfter.
+func (b *PollingBase) Finished() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.finished
+}
+
+// PollAfter is Poll for a caller that decided to poll when seen polls had finished: if another has finished since, it
+// shares that one's result, as if it had joined it in flight, so callers starting together make one request however
+// they are scheduled. (A poll only finishes for the header that is current, so it is for the caller's or a later one.)
+// It reports whether it made the request itself.
+func (b *PollingBase) PollAfter(seen int) (bool, error) {
+	return b.poll(&seen)
+}
+
+// poll is Poll, or PollAfter if seen is set:
+func (b *PollingBase) poll(seen *int) (bool, error) {
 	b.mu.Lock()
 
 	if b.busy {
 		ch := make(chan error, 1)
 		b.waiters = append(b.waiters, ch)
 		b.mu.Unlock()
-		return <-ch
+		return false, <-ch
 	}
 
 	if b.stopped {
 		b.mu.Unlock()
-		return nil
+		return false, nil
+	}
+
+	if seen != nil && b.finished != *seen {
+		defer b.mu.Unlock()
+		return false, b.lastErr
 	}
 
 	b.busy = true
@@ -211,6 +239,8 @@ func (b *PollingBase) Poll() error {
 
 	b.busy = false
 	b.awaitingFirstPollResult = false
+	b.finished++
+	b.lastErr = err
 	waiters := b.waiters
 	b.waiters = nil
 	b.mu.Unlock()
@@ -220,7 +250,7 @@ func (b *PollingBase) Poll() error {
 		close(ch)
 	}
 
-	return err
+	return true, err
 }
 
 // doPoll makes one request, and returns the x-featurehub header it was made for:

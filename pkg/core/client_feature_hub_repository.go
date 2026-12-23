@@ -88,8 +88,17 @@ func (r *ClientFeatureHubRepository) featuresContext() (string, bool) {
 // featuresFor reports whether the features held may be answered for a context (its x-featurehub header): they
 // were fetched for it, or it isn't known what they were fetched for. It takes no lock.
 func (r *ClientFeatureHubRepository) featuresFor(header string) bool {
-	context, known := r.featuresContext()
-	return !known || context == header
+	return r.setFor(header) != nil
+}
+
+// setFor is the features held if they may be answered for a context (see featuresFor), or nil. A resolution reads its
+// feature from this set rather than looking again, as another context's features can replace it at any moment. It takes
+// no lock.
+func (r *ClientFeatureHubRepository) setFor(header string) *featureSet {
+	if set := r.features.Load(); set != nil && (!set.known || set.context == header) {
+		return set
+	}
+	return nil
 }
 
 // sha is the SHA of the current features:
@@ -208,7 +217,12 @@ func (r *ClientFeatureHubRepository) closeWithin(timeout time.Duration) {
 // GetFeature searches for a feature by key. It takes no lock: the feature may be updated while it is being
 // evaluated, which is expected, so interceptors run without any lock held and may read features themselves.
 func (r *ClientFeatureHubRepository) GetFeature(context context.Context, key string) (feature *models.FeatureState, matched bool, value interface{}, err error) {
-	feature, ok := r.featureMap()[key]
+	return r.getFeatureFrom(r.featureMap(), context, key)
+}
+
+// getFeatureFrom is GetFeature, from features already read:
+func (r *ClientFeatureHubRepository) getFeatureFrom(features map[string]*models.FeatureState, context context.Context, key string) (feature *models.FeatureState, matched bool, value interface{}, err error) {
+	feature, ok := features[key]
 
 	// regardless of whether we found it or not, we need to walk the interceptors passing what we found
 	if interceptors := r.interceptors(); interceptors != nil {

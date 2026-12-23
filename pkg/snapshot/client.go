@@ -52,6 +52,8 @@ type Client struct {
 	loaded      bool       // that context's features have been loaded
 	nextAllowed time.Time  // before this, an unforced request does nothing
 	started     bool       // Connect has been called
+	finished    int        // how many requests have finished for the context they were made for, whatever they came to
+	before      int        // finished, when the context last changed
 	timer       *time.Timer
 
 	stopped    atomic.Bool
@@ -103,10 +105,12 @@ func (c *Client) Connect() {
 		return
 	}
 	c.started = true
+	seen := c.before
 	c.mu.Unlock()
 
 	first := func() {
-		if err := c.request(true); err != nil {
+		// unless a read or a context change has got in first
+		if err := c.requestAfter(seen); err != nil {
 			c.logger.WithError(err).Error("featurehub: could not fetch the feature snapshot")
 		}
 		c.scheduleNext()
@@ -144,23 +148,16 @@ func (c *Client) ContextChange(header string) {
 	c.mu.Lock()
 	if c.context != header {
 		c.context, c.loaded = header, false
+		c.before = c.finished
 		c.changes++
 	}
-	wanted := c.started && !c.loaded
+	wanted, seen := c.started && !c.loaded, c.finished
 	c.mu.Unlock()
 	if !wanted {
 		return
 	}
 	go func() {
-		c.requestMu.Lock()
-		defer c.requestMu.Unlock()
-		c.mu.Lock()
-		loaded := c.loaded
-		c.mu.Unlock()
-		if loaded {
-			return // by the request this one waited for
-		}
-		if err := c.requestLocked(true); err != nil {
+		if err := c.requestAfter(seen); err != nil {
 			c.logger.WithError(err).Error("featurehub: could not fetch the feature snapshot for the new context")
 		}
 	}()
@@ -286,11 +283,31 @@ func (c *Client) request(force bool) error {
 	return c.requestLocked(force)
 }
 
+// requestAfter makes a forced request for a caller that decided to when seen requests had finished, unless one for the
+// current context has finished since, whatever it came to: callers asking together share one request, and its failure.
+func (c *Client) requestAfter(seen int) error {
+	c.requestMu.Lock()
+	defer c.requestMu.Unlock()
+	c.mu.Lock()
+	shared := c.loaded || c.finished != seen
+	c.mu.Unlock()
+	if shared {
+		return nil
+	}
+	return c.requestLocked(true)
+}
+
+// requestLocked makes a request, unless the last response is still fresh and force is false. requestMu must be held.
 func (c *Client) requestLocked(force bool) error {
 	if c.stopped.Load() {
 		return nil
 	}
 	started := time.Now()
+	// read before the context is, so that a change in between is seen as one made since (and this request's response as
+	// answering nobody who asked for the new context)
+	c.mu.Lock()
+	changes := c.changes
+	c.mu.Unlock()
 	requestURL, header := c.requestFor()
 
 	c.mu.Lock()
@@ -299,11 +316,17 @@ func (c *Client) requestLocked(force bool) error {
 		return nil
 	}
 	etag := ""
-	changes := c.changes
 	if c.etagURL == requestURL && c.etagChanges == changes {
 		etag = c.etag
 	}
 	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.changes == changes { // (one for a context that has since changed answers nobody)
+			c.finished++
+		}
+		c.mu.Unlock()
+	}()
 
 	ctx := c.ctx
 	if c.options.RequestTimeout > 0 {

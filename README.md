@@ -42,7 +42,8 @@ Capabilities
 | Feature Properties (OpenFeature flag metadata)   |    N     | Y        |
 | OpenFeature Provider                             |    N     | Y        |
 
-(1) Polling only: a server-evaluated SDK key can't be streamed by the Go SDK.
+(1) Polling only: a server-evaluated SDK key can't be streamed by the Go SDK. It is for one user, one provider and one
+context, never more (see [below](#the-evaluation-context-and-rollout-strategies)).
 
 Catch and release (holding feature updates back until the application asks for them) is not supported in the
 Go SDK: updates are applied as soon as they arrive.
@@ -82,8 +83,13 @@ unless you set `ServerAddress` and `SDKKey` on it first.
 `FEATUREHUB_CONNECT_TYPE` and `FEATUREHUB_CONNECT_INTERVAL` (see [Environment variables](#environment-variables)).
 A mode set in code always wins over the environment.
 
-A server-evaluated SDK key (one without a `*`) can't be streamed by the Go SDK, so it must poll: with no mode in
-code or the environment, or with `Streaming()`, it is a configuration error.
+There are two types of SDK key:
+
+* A client-evaluated key (one with a `*`) evaluates the features in the SDK, for the context of each read. A server
+  that handles requests for many users needs this type.
+* A server-evaluated key (one without a `*`) gets features FeatureHub has already evaluated. It is for one user, one
+  provider and one context, never more. The Go SDK can't stream it, so it must poll: with no mode in code or the
+  environment, or with `Streaming()`, it is a configuration error.
 
 The polling interval must be at least 5 seconds (`core.MinPollingInterval`), so no configuration polls a server
 too often. A shorter one (or a negative one), set in code or with `FEATUREHUB_CONNECT_INTERVAL`, is an error:
@@ -206,8 +212,8 @@ checked against its conformance suite):
   anchored unless the pattern anchors itself. An invalid pattern never matches, and nor does a match that takes
   longer than 100ms.
 
-In an HTTP server, put the user into OpenFeature's transaction context once per request (for example in a
-middleware), and every read during the request uses it:
+An HTTP server has many users, so it needs a client-evaluated key. Put the user into OpenFeature's transaction context
+once per request (for example in a middleware), and every read during the request uses it:
 
 ```go
 func featureContext(next http.Handler) http.Handler {
@@ -229,20 +235,32 @@ Go SDK only supports them when polling (`ActiveRest` or `PassiveRest`): the stre
 context. The context is sent as the `x-featurehub` header: each attribute as `name=` and its values joined by `,`
 (query-encoded), sorted and joined by `,`, e.g. `country=nz,userkey=fred`.
 
-A provider with a server-evaluated key has one active context at a time. At first it is the evaluation context
-`Init` is given: OpenFeature's global context when the provider is registered (`openfeature.SetEvaluationContext`
-before `SetProviderAndWait`). A read with that context is answered at once. A read with another context changes
-the active context: the provider fetches that context's features, and the read waits for them, for up to
-`WithWaitForData` (10 seconds if it isn't set). If they haven't arrived by then, the read gets its default value
-with `PROVIDER_NOT_READY`, and the next read for that context waits again, without fetching again. Initialising
-the provider again with another context changes it too, and `Init` waits for that context's features (it
-fails with a `GENERAL` error if they don't arrive within `WithWaitForData`). Reads take
-turns while a change is in progress, and a read is never answered with another context's features. Once
-FeatureHub has stopped the provider for good (see below), only the context of the features it holds is answered;
-any other is `PROVIDER_NOT_READY`.
+**A server-evaluated key is for one user, one provider and one context, never more.** The provider holds the values
+FeatureHub worked out for that one user. It suits a process that acts for a single user, such as a batch job. A server
+that handles requests for many users needs a client-evaluated key (one with a `*`), which evaluates each read for its
+own context.
 
-Server-evaluated keys are meant for processes that act for one user at a time, such as batch jobs. A server that
-serves many users should use a client-evaluated key, whose reads are each evaluated for their own context.
+Set the user's context before registering the provider, and read without giving another one:
+
+```go
+	openfeature.SetEvaluationContext(openfeature.NewEvaluationContext("batch-worker", map[string]any{"country": "nz"}))
+
+	provider := client.New(serverAddress, serverEvaluatedKey)
+	provider.WithWaitForData(10 * time.Second)
+	provider.ActiveRest(30 * time.Second)
+	if err := openfeature.SetProviderAndWait(provider); err != nil {
+		log.Fatalf("Error connecting to FeatureHub: %s", err)
+	}
+```
+
+To act for a different user, close this provider (`openfeature.Shutdown()`), then set their context and register a new
+one.
+
+That user's own attributes may change (their plan, say). The first read with the changed context fetches its features
+and waits for them, for up to `WithWaitForData` (10 seconds if it isn't set). If they haven't arrived by then, the read
+gets its default value with `PROVIDER_NOT_READY`, and the next one waits again. Reads take turns meanwhile, and none is
+answered with the features of a context other than its own. Once FeatureHub has stopped the provider for good (see
+below), only the context of the features it holds is answered; any other is `PROVIDER_NOT_READY`.
 
 ### Events
 
@@ -378,8 +396,8 @@ that isn't set.
 | Variable | Meaning |
 |---|---|
 | `FEATUREHUB_EDGE_URL` | the FeatureHub Edge URL (`client.New`'s server address) |
-| `FEATUREHUB_CLIENT_API_KEY` | a client-evaluated SDK key |
-| `FEATUREHUB_SERVER_API_KEY` | a server-evaluated SDK key, used if `FEATUREHUB_CLIENT_API_KEY` isn't set |
+| `FEATUREHUB_CLIENT_API_KEY` | a client-evaluated SDK key, which a server with many users needs |
+| `FEATUREHUB_SERVER_API_KEY` | a server-evaluated SDK key (for one user, one provider and one context, never more), used if `FEATUREHUB_CLIENT_API_KEY` isn't set |
 | `FEATUREHUB_CONNECT_TYPE` | `active`, `passive` or `streaming` (in any case): the mode, if none is set in code |
 | `FEATUREHUB_CONNECT_INTERVAL` | the polling interval, for `active` and `passive`, which need one; set alone, it polls actively. Not used when streaming |
 | `FEATUREHUB_POLLING_REQ_TIMEOUT` | how long a poll may take (default `8s`) |
@@ -530,7 +548,8 @@ answers every request with `500`. (The same applies to a provider fed by another
   evaluates the strategies for each read's context, as for a client-evaluated key.
 * With `SendContext`, the evaluation context given to `Init` (OpenFeature's global context when the provider is
   registered) is sent as query parameters, added to any in the URL, and the server evaluates the features for it,
-  as for a server-evaluated key.
+  as for a server-evaluated key. As with one, the provider is then for one user and one context, never more: without
+  `SendContext`, it can serve many.
 * The `ETag` of each response is sent back as `If-None-Match` for the same URL, until the context changes.
   Each poll starts the full interval after the previous one finished, whether it succeeded or failed.
 * A `4xx` response (other than `429`, as your server may rate-limit) stops the provider for good: it is stale if it already had

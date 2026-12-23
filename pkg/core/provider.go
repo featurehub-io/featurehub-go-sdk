@@ -48,7 +48,8 @@ func (c *Config) Init(evaluationContext openfeature.EvaluationContext) error {
 // registered. It connects to FeatureHub and waits for the first features: until ctx is done, for at most
 // WithWaitForData if it is set (connecting included). For a server-evaluated SDK key (one without a "*"), the
 // evaluation context given (OpenFeature's global context when the provider is registered) is sent to the server,
-// which evaluates the features for it. It is the provider's one active context: an evaluation with another context changes it, and
+// which evaluates the features for it. Such a key is for one user, one provider and one context, never more. It is the
+// provider's one active context: an evaluation with another context changes it, and
 // waits for that context's features (see resolve).
 //
 // It fails with a PROVIDER_FATAL error if FeatureHub stops the connection for good (e.g. the SDK key is rejected)
@@ -65,6 +66,7 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 	}
 
 	var header *string
+	var attributes map[string][]string
 	if !c.ClientEvaluated() {
 		fhContext, err := mapEvaluationContext(evaluationContext.TargetingKey(), evaluationContext.Attributes())
 		if err != nil {
@@ -73,11 +75,10 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 				cause: err,
 			}
 		}
-		attributes := fhContext.WireAttributes()
+		attributes = fhContext.WireAttributes()
 		header = new(models.HeaderFromAttributes(attributes))
-		c.setActiveContext(*header, attributes)
 	}
-	if err := c.connectWithin(ctx, start, header); err != nil {
+	if err := c.connectWithin(ctx, start, header, attributes); err != nil {
 		return err
 	}
 
@@ -94,7 +95,7 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 // connecting makes the first request, and a server can accept it and never answer (the protocol's
 // providers.initialisation.covers_start). When Init gives up, connecting carries on, and PROVIDER_READY announces the
 // features if they arrive.
-func (c *Config) connectWithin(ctx context.Context, start time.Time, header *string) error {
+func (c *Config) connectWithin(ctx context.Context, start time.Time, header *string, attributes map[string][]string) error {
 	var deadline <-chan time.Time
 	if c.WaitForData != nil {
 		timer := time.NewTimer(*c.WaitForData - time.Since(start))
@@ -105,7 +106,7 @@ func (c *Config) connectWithin(ctx context.Context, start time.Time, header *str
 	result := make(chan error)
 	abandoned := make(chan struct{})
 	go func() {
-		err := c.connect(header)
+		err := c.connect(header, attributes)
 		select {
 		case result <- err:
 		case <-abandoned:
@@ -143,6 +144,7 @@ func (c *Config) notReadyInTime() error {
 // that is sent the context: an Init with a new context changes it (the protocol's providers.initialisation: a
 // context change still in progress at the deadline is a GENERAL error, not success with another context's
 // features). It gives up when ctx is done, WaitForData (from start) runs out, or the source stops for good.
+// If another context has been asked for since, this one's features won't arrive, so it waits for that one's.
 func (c *Config) waitForContext(ctx context.Context, start time.Time, header string) error {
 	var deadline <-chan time.Time
 	if c.WaitForData != nil {
@@ -166,7 +168,7 @@ func (c *Config) waitForContext(ctx context.Context, start time.Time, header str
 			return initError(errors.NewErrConfigClosed())
 		}
 		_, signal := c.context.channels()
-		if repository.featuresFor(header) {
+		if repository.featuresFor(header) || repository.featuresFor(c.context.activeHeader()) {
 			return nil
 		}
 		select {
@@ -176,6 +178,9 @@ func (c *Config) waitForContext(ctx context.Context, start time.Time, header str
 		case <-deadline:
 			return general(fmt.Sprintf("did not arrive within %s", *c.WaitForData))
 		case <-ticker.C:
+			if c.closed.Load() {
+				return initError(errors.NewErrConfigClosed())
+			}
 			if client := c.currentEdgeClient(); client == nil || client.Stopped() {
 				return general("can't be fetched: the source has stopped")
 			}
@@ -532,14 +537,17 @@ func (c *Config) resolve(ctx context.Context, flag string, flatCtx openfeature.F
 
 	// a source that is sent the context has one active context: the features are only ever those of the
 	// evaluation's own context
+	features := repository.featureMap
 	if !c.ClientEvaluated() {
 		header, attributes, err := contextHeader(flatCtx)
 		if err != nil {
 			return failure(openfeature.NewInvalidContextResolutionError(err.Error()), nil)
 		}
-		if failed := c.awaitContext(ctx, repository, header, attributes); failed != nil {
+		set, failed := c.awaitContext(ctx, repository, header, attributes)
+		if failed != nil {
 			return *failed
 		}
+		features = func() map[string]*models.FeatureState { return set.features }
 	}
 
 	var fhContext *models.Context
@@ -558,7 +566,7 @@ func (c *Config) resolve(ctx context.Context, flag string, flatCtx openfeature.F
 	}
 
 	c.pollIfPassive() // for a flag that isn't held too: it may be new
-	feature, matched, value, _ := repository.GetFeature(ctx, flag)
+	feature, matched, value, _ := repository.getFeatureFrom(features(), ctx, flag)
 	if feature == nil {
 		return failure(openfeature.NewFlagNotFoundResolutionError(fmt.Sprintf("Flag '%s' was not found in this FeatureHub environment.", flag)), nil)
 	}

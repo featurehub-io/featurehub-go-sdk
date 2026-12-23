@@ -22,7 +22,8 @@ const (
 // implementations. Call one of Streaming(), ActiveRest(interval), or PassiveRest(interval) before registering it
 // with OpenFeature to select the edge type. Otherwise FEATUREHUB_CONNECT_TYPE (active, passive or streaming) and
 // FEATUREHUB_CONNECT_INTERVAL choose it; with neither set, it streams. A server-evaluated key (one without a "*")
-// can't be streamed, so it must poll.
+// can't be streamed, so it must poll, and is for one user, one provider and one context, never more: a server that
+// handles many users needs a client-evaluated key.
 //
 // An empty serverAddress is read from FEATUREHUB_EDGE_URL. An empty sdkKey is read from FEATUREHUB_CLIENT_API_KEY,
 // or else FEATUREHUB_SERVER_API_KEY. Either may still be empty if the variables are not set; the provider then

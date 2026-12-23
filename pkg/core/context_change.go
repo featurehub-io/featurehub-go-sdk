@@ -63,7 +63,8 @@ func (c *Config) contextFeatures() {
 }
 
 // setActiveContext makes a context (its x-featurehub header and attributes) the active one: the one sent to the
-// source.
+// source. edgeMu must be held until the edge client has been told of it (ContextChange), so that when several contexts are
+// asked for at once the active one is the one the edge client was last told of.
 func (c *Config) setActiveContext(header string, attributes map[string][]string) {
 	c.contextAttributes.Store(&attributes)
 	c.context.active.Store(&header)
@@ -80,8 +81,8 @@ func (c *Config) contextWait() time.Duration {
 
 // awaitContext makes sure the features held are those of the resolution's context (its x-featurehub header and
 // attributes), for a provider that sends the context (the protocol's providers.context_change.single_context; Go
-// is an asynchronous SDK, as its OpenFeature SDK gives each resolution its context). It returns nil when the
-// resolution can go ahead, or the failure to return:
+// is an asynchronous SDK, as its OpenFeature SDK gives each resolution its context). It returns the
+// features to resolve from, or the failure to return:
 //   - When the active context is the resolution's and the features held are its features, it returns at once,
 //     taking no lock (the usual case: every resolution with the context given to Init).
 //   - Otherwise resolutions take turns. One for another context starts a change: it becomes the active context,
@@ -89,15 +90,17 @@ func (c *Config) contextWait() time.Duration {
 //     context, waits for the active context's features, up to contextWait (from when it started waiting). If they
 //     have not arrived by then, it is PROVIDER_NOT_READY; the next resolution for that context waits again,
 //     without asking the source again (but for passive polling's usual refresh), and one for yet another context starts a new change.
+//   - If an Init makes another context the active one meanwhile, this one's features won't arrive: it is
+//     PROVIDER_NOT_READY at once.
 //   - Once the source has stopped for good, nothing can be fetched: a change only records the context, and only
 //     the context the features held belong to resolves; any other is PROVIDER_NOT_READY.
 //
 // No resolution is ever answered from another context's features, as long as the edge client says which context
 // its features are for (interfaces.ProcessFeaturesFor, as the polling and snapshot clients do). Features it doesn't
 // say this of (ProcessFeatures) are taken to be the active context's.
-func (c *Config) awaitContext(ctx context.Context, repository *ClientFeatureHubRepository, header string, attributes map[string][]string) *resolution {
-	if c.context.activeHeader() == header && repository.featuresFor(header) {
-		return nil
+func (c *Config) awaitContext(ctx context.Context, repository *ClientFeatureHubRepository, header string, attributes map[string][]string) (*featureSet, *resolution) {
+	if set := repository.setFor(header); set != nil && c.context.activeHeader() == header {
+		return set, nil
 	}
 
 	timer := time.NewTimer(c.contextWait())
@@ -106,20 +109,14 @@ func (c *Config) awaitContext(ctx context.Context, repository *ClientFeatureHubR
 	select {
 	case turn <- struct{}{}:
 	case <-timer.C:
-		return notReadyForContext("")
+		return nil, notReadyForContext("")
 	case <-ctx.Done():
-		return notReadyForContext(ctx.Err().Error())
+		return nil, notReadyForContext(ctx.Err().Error())
 	}
 	defer func() { <-turn }()
 
-	client := c.currentEdgeClient()
-	stopped := client == nil || client.Stopped()
-	if c.context.activeHeader() != header {
-		c.setActiveContext(header, attributes)
-		if !stopped {
-			client.ContextChange(header)
-		}
-	} else if !stopped {
+	client, stopped, changed := c.changeContext(header, attributes)
+	if !changed && !stopped {
 		c.pollIfPassive() // its request may have failed, and nothing else asks again (at most once an interval)
 	}
 
@@ -127,28 +124,48 @@ func (c *Config) awaitContext(ctx context.Context, repository *ClientFeatureHubR
 	defer ticker.Stop()
 	for {
 		_, signal := c.context.channels()
-		if repository.featuresFor(header) {
-			return nil
+		if set := repository.setFor(header); set != nil {
+			return set, nil
+		}
+		if c.context.activeHeader() != header {
+			return nil, notReadyForContext("another context has replaced it")
 		}
 		if stopped {
 			r := failure(openfeature.NewProviderNotReadyResolutionError(
 				"FeatureHub has stopped sending features, so none can be fetched for this evaluation context"), nil)
-			return &r
+			return nil, &r
 		}
 		select {
 		case <-signal:
 		case <-ticker.C:
 			if c.closed.Load() {
 				r := failure(openfeature.NewProviderFatalResolutionError("the FeatureHub provider has been shut down"), nil)
-				return &r
+				return nil, &r
 			}
 			stopped = client.Stopped()
 		case <-timer.C:
-			return notReadyForContext("")
+			return nil, notReadyForContext("")
 		case <-ctx.Done():
-			return notReadyForContext(ctx.Err().Error())
+			return nil, notReadyForContext(ctx.Err().Error())
 		}
 	}
+}
+
+// changeContext makes a resolution's context the active one, if it isn't already, and asks the edge client for its
+// features unless it has stopped. It returns the client (nil if there is none), whether it has stopped, and whether the
+// context changed.
+func (c *Config) changeContext(header string, attributes map[string][]string) (interfaces.EdgeClient, bool, bool) {
+	c.edgeMu.Lock()
+	defer c.edgeMu.Unlock()
+	stopped := c.client == nil || c.client.Stopped()
+	if c.context.activeHeader() == header {
+		return c.client, stopped, false
+	}
+	c.setActiveContext(header, attributes)
+	if !stopped {
+		c.client.ContextChange(header)
+	}
+	return c.client, stopped, true
 }
 
 // notReadyForContext is the failure of a resolution whose context's features have not arrived in time:
