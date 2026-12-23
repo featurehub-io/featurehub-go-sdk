@@ -23,6 +23,7 @@ import (
 func mapEvaluationContext(targetingKey string, attributes map[string]any) (*models.Context, error) {
 	fhContext := &models.Context{Custom: make(map[string]interface{})}
 	targetingAttribute, userkeyAttribute := "", ""
+	emptyUserkey := false
 
 	for key, value := range attributes {
 		if value == nil {
@@ -41,6 +42,8 @@ func mapEvaluationContext(targetingKey string, attributes map[string]any) (*mode
 			targetingAttribute = wireString(value)
 		case "userkey":
 			userkeyAttribute = wireString(value)
+			list, isList := models.AsList(value)
+			emptyUserkey = isList && len(list) == 0
 		case "session":
 			fhContext.Session = wireString(value)
 		case "device":
@@ -63,6 +66,10 @@ func mapEvaluationContext(targetingKey string, attributes map[string]any) (*mode
 		fhContext.Userkey = targetingAttribute
 	default:
 		fhContext.Userkey = userkeyAttribute
+		if emptyUserkey {
+			// supplied, though empty: not an absent attribute, which a DATE or DATETIME strategy uses the clock for
+			fhContext.Custom["userkey"] = []string{}
+		}
 	}
 	return fhContext, nil
 }
