@@ -85,7 +85,7 @@ func loadLocalYaml(logger *logrus.Logger, paths ...string) map[string]interface{
 
 	overrides := make(map[string]interface{}, len(contents.FlagValues))
 	for key, node := range contents.FlagValues {
-		datesAsText(&node)
+		datesAsText(&node, map[*yaml.Node]bool{})
 		var raw interface{}
 		err := node.Decode(&raw)
 		var converted interface{}
@@ -102,16 +102,19 @@ func loadLocalYaml(logger *logrus.Logger, paths ...string) map[string]interface{
 	return overrides
 }
 
-// datesAsText makes the dates and times in a value, which YAML would read as times, the text they are written as:
-func datesAsText(node *yaml.Node) {
+// datesAsText makes the dates and times in a value, which YAML would read as times, the text they are written as. Each node
+// is only visited once, as an alias can be inside its own anchor (which Decode then reports as an error):
+func datesAsText(node *yaml.Node, visited map[*yaml.Node]bool) {
+	if node == nil || visited[node] {
+		return
+	}
+	visited[node] = true
 	if node.ShortTag() == "!!timestamp" {
 		node.Tag = "!!str"
 	}
-	if node.Alias != nil {
-		datesAsText(node.Alias)
-	}
+	datesAsText(node.Alias, visited)
 	for _, child := range node.Content {
-		datesAsText(child)
+		datesAsText(child, visited)
 	}
 }
 
