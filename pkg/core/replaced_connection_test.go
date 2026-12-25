@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/interfaces"
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/open-feature/go-sdk/openfeature"
@@ -48,4 +49,60 @@ func TestLateFeaturesFromAReplacedConnectionAreIgnored(t *testing.T) {
 
 	sources[1].repository.ProcessFeature(pastry(3, "new"))
 	assert.Equal(t, "new", read())
+}
+
+// Nor does its end count: an edge client may be stopped by its server just before it is replaced, and report it just after.
+func TestALateStopOfAReplacedConnectionIsIgnored(t *testing.T) {
+	for name, reason := range map[string]error{"rejected": errors.ErrKeyRejected, "stale": errors.ErrServerRequestedStop} {
+		for state, ready := range map[string]bool{"ready": true, "not ready": false} {
+			t.Run(name+" "+state, func(t *testing.T) {
+				var sources []*planSource
+				config := NewConfig("http://isaan.example", clientEvaluatedKey, func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+					sources = append(sources, &planSource{repository: repository})
+					if ready {
+						repository.ProcessFeatures([]*models.FeatureState{pastry(1, "value")})
+					}
+					return sources[len(sources)-1], nil
+				}).ActiveRest(time.Hour)
+				t.Cleanup(config.Shutdown)
+				config.WithWaitForData(20 * time.Millisecond)
+				var told []models.ConnectionEvent
+				config.AddConnectionEventListener(func(event models.ConnectionEvent) { told = append(told, event) })
+				_ = config.Init(openfeature.EvaluationContext{})
+				config.ActiveRest(2 * time.Hour)
+				_ = config.Init(openfeature.EvaluationContext{})
+				require.Len(t, sources, 2)
+
+				config.ReportStoppedFrom(sources[0].repository, errors.NewStopReason(reason, "status"), "late", nil)
+				time.Sleep(2 * afterInitDelay)
+				assert.Empty(t, drainEvents(config))
+				assert.Empty(t, told)
+				assert.False(t, config.ConnectionFailed())
+				assert.False(t, config.EnvironmentStale())
+				sources[1].repository.ProcessFeatures([]*models.FeatureState{pastry(2, "new")})
+				assert.Equal(t, "new", config.StringEvaluation(t.Context(), "pastry", "none", nil).Value)
+
+				config.ReportStoppedFrom(sources[1].repository, errors.NewStopReason(reason, "status"), "its own", nil)
+				assert.Len(t, told, 1, "the new one's own end counts")
+			})
+		}
+	}
+}
+
+// A connection's end that is still waiting to be told to OpenFeature (until Init's result is recorded) is not told of the
+// connection that has replaced it:
+func TestAStaleEventStillHeldIsDroppedWithItsConnection(t *testing.T) {
+	var sources []*planSource
+	config := NewConfig("http://isaan.example", clientEvaluatedKey, func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+		sources = append(sources, &planSource{repository: repository})
+		repository.ProcessFeatures([]*models.FeatureState{pastry(1, "value")})
+		return sources[len(sources)-1], nil
+	}).ActiveRest(time.Hour)
+	t.Cleanup(config.Shutdown)
+	require.NoError(t, config.Init(openfeature.EvaluationContext{}))
+	config.ReportStoppedFrom(sources[0].repository, errors.NewStopReason(errors.ErrServerRequestedStop, "status 236"), "stale", nil)
+	config.ActiveRest(2 * time.Hour)
+	require.NoError(t, config.Init(openfeature.EvaluationContext{}))
+	time.Sleep(3 * afterInitDelay)
+	assert.Empty(t, drainEvents(config))
 }

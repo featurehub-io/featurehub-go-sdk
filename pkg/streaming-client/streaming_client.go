@@ -332,10 +332,10 @@ func (c *StreamingClient) reportFatalError(err error, message string, details ma
 	c.reportServerStop(err, message, details)
 }
 
-// reportServerStop tells the config that the client has stopped for good (see Config.ReportStopped):
+// reportServerStop tells the config that the client has stopped for good (see Config.ReportStoppedFrom):
 func (c *StreamingClient) reportServerStop(reason error, message string, details map[string]interface{}) {
 	if c.config != nil {
-		c.config.ReportStopped(reason, message, details)
+		c.config.ReportStoppedFrom(c.repository, reason, message, details)
 	} else {
 		c.logger.WithError(reason).WithFields(details).Warn(message)
 	}

@@ -4,6 +4,7 @@ import (
 	goerrors "errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,6 +74,7 @@ type Config struct {
 	context           singleContext                       // the one active context, for a source that is sent it
 	user              atomic.Pointer[string]              // the one user's key ("" is anonymous), for a source that is sent the context (nil: not known yet)
 	failed            atomic.Bool                         // the source rejected the provider before it had features: evaluations are PROVIDER_FATAL
+	stopMu            sync.Mutex                          // makes ending a connection and reporting that it stopped take turns; taken after edgeMu, never before
 	eventsMu          sync.Mutex                          // guards the fields below, and keeps events in order
 	initsRunning      int                                 // Inits in progress
 	settling          int                                 // Inits that returned less than afterInitDelay ago
@@ -291,7 +293,9 @@ func (c *Config) closeEdge() {
 		c.client.Close()
 		c.client = nil
 		if state := c.state.Load(); state != nil {
+			c.stopMu.Lock()
 			state.repository.newConnection()
+			c.stopMu.Unlock()
 		}
 	}
 }
@@ -449,8 +453,7 @@ func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, error)
 
 	// closed was checked under edgeMu, which Close needs, so the repository is never nil here
 	repository := c.repo()
-	c.newConnection(repository) // an earlier client's end is not this one's
-	client, err := c.EdgeProvider(c, &connectionRepository{ClientFeatureHubRepository: repository, connection: repository.newConnection()})
+	client, err := c.EdgeProvider(c, &connectionRepository{ClientFeatureHubRepository: repository, connection: c.newConnection(repository)})
 	if err != nil {
 		return nil, err
 	}
@@ -469,13 +472,20 @@ func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, error)
 }
 
 // newConnection forgets how an earlier edge client stopped (it was rejected, or the environment was stale), as a new one
-// starts afresh:
-func (c *Config) newConnection(repository *ClientFeatureHubRepository) {
+// starts afresh, and returns the new one's connection (see connectionRepository). Nothing the earlier one still brings or
+// reports counts from here on:
+func (c *Config) newConnection(repository *ClientFeatureHubRepository) int {
+	c.stopMu.Lock()
+	defer c.stopMu.Unlock()
 	c.failed.Store(false)
 	c.eventsMu.Lock()
 	c.stale = nil
+	c.heldEvents = slices.DeleteFunc(c.heldEvents, func(event openfeature.Event) bool {
+		return event.EventType == openfeature.ProviderStale
+	})
 	c.eventsMu.Unlock()
 	repository.connection.reset()
+	return repository.newConnection()
 }
 
 // Validate can be called to check various config options:
@@ -571,8 +581,23 @@ func validatePollingInterval(interval time.Duration) error {
 //     error too); a stop the server asked for (236, edge.stale) is only logged, as Init fails without features
 //
 // The event's metadata has the details and the error. It never blocks the caller (so it may be called under edgeMu)
-// and never stops the process.
+// and never stops the process. An edge client should use ReportStoppedFrom, as this can't tell whether it has been replaced.
 func (c *Config) ReportStopped(reason error, message string, details map[string]interface{}) {
+	c.reportStopped(nil, reason, message, details)
+}
+
+// ReportStoppedFrom is ReportStopped for an edge client, with the repository it was given. It is ignored if the edge client
+// has been replaced since (by Streaming, ActiveRest or PassiveRest), as its end says nothing about the one that replaced it.
+func (c *Config) ReportStoppedFrom(repository interfaces.InternalRepository, reason error, message string, details map[string]interface{}) {
+	var from *contextReceiver
+	if connection, ok := repository.(*connectionRepository); ok {
+		from = connection.from()
+	}
+	c.reportStopped(from, reason, message, details)
+}
+
+// reportStopped is ReportStoppedFrom, where from is the edge client's connection, or nil if it isn't known:
+func (c *Config) reportStopped(from *contextReceiver, reason error, message string, details map[string]interface{}) {
 	logger := c.Logger
 	if logger == nil {
 		logger = logrus.StandardLogger()
@@ -587,13 +612,22 @@ func (c *Config) ReportStopped(reason error, message string, details map[string]
 	}
 
 	repository := c.repo()
+	// the connection's listeners are told last, without the lock, so they may call the config
+	tell := func() {}
+	defer func() { tell() }()
+	c.stopMu.Lock()
+	defer c.stopMu.Unlock()
+	if from != nil && !from.Current() {
+		logger.WithError(reason).Debug("Ignoring the end of a connection that has been replaced")
+		return
+	}
 	// the connection event follows the provider's own event (repository.connection_events.order)
 	if repository != nil {
 		event := models.ConnectionFailed
 		if goerrors.Is(reason, errors.ErrServerRequestedStop) {
 			event = models.EnvironmentStale
 		}
-		defer repository.markConnectionEvent(event)
+		tell = repository.markConnectionEvent(event)
 	}
 
 	if repository != nil && repository.IsReady() {

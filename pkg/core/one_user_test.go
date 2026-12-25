@@ -117,3 +117,18 @@ func TestAClientEvaluatedKeyTakesAnyUser(t *testing.T) {
 		assert.NoError(t, result.Error())
 	}
 }
+
+// User keys are compared byte by byte: a composed e-acute and an e followed by a combining accent are two users, though they
+// look the same.
+func TestUserKeysThatLookTheSameAreTwoUsers(t *testing.T) {
+	composed, combining := "ren\u00e9", "rene\u0301"
+	for user, other := range map[string]string{composed: combining, combining: composed} {
+		config := newAnonymousProvider(t, false)
+		_ = config.StringEvaluation(t.Context(), "pastry", "none", openfeature.FlattenedContext{openfeature.TargetingKey: user})
+		again := config.StringEvaluation(t.Context(), "pastry", "none", openfeature.FlattenedContext{openfeature.TargetingKey: user})
+		assert.ErrorContains(t, again.Error(), string(openfeature.ProviderNotReadyCode))
+		refused := config.StringEvaluation(t.Context(), "pastry", "none", openfeature.FlattenedContext{openfeature.TargetingKey: other})
+		assertRefused(t, refused.Error())
+		assert.NotContains(t, refused.Error().Error(), other)
+	}
+}

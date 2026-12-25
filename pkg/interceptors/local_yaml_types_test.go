@@ -49,3 +49,12 @@ func TestAParseErrorDoesNotLogTheFilesValues(t *testing.T) {
 	assert.NotEmpty(t, logged.String())
 	assert.NotContains(t, logged.String(), "hunter2")
 }
+
+// The protocol's errors-in-logs: a parser's message can quote the file.
+func TestAnUndefinedAliasIsNotNamedInTheLog(t *testing.T) {
+	for _, yaml := range []string{"flagValues:\n  a: *hunter2\n", "flagValues:\n  a: [1, {b: *hunter2}]\n", "flagValues:\n  a: !!int hunter2\n", "flagValues:\n  a: !!float hunter2\n", "flagValues:\n  a: {<<: hunter2}\n", "flagValues:\n  \"hunter2: 1\n"} {
+		_, logged := yamlOverride(t, yaml)
+		assert.NotEmpty(t, logged.String(), yaml)
+		assert.NotContains(t, logged.String(), "hunter2", yaml)
+	}
+}

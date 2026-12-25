@@ -416,7 +416,7 @@ func (c *Client) requestLocked(force bool) (err error) {
 	case rejected:
 		reason := errors.NewStopReason(errors.ErrKeyRejected, fmt.Sprintf("status %d", status))
 		if c.stop(reason) {
-			c.config.ReportStopped(reason, fmt.Sprintf("%s rejected the request; no further requests will be made", safe.URL(c.url.String())),
+			c.config.ReportStoppedFrom(c.repository, reason, fmt.Sprintf("%s rejected the request; no further requests will be made", safe.URL(c.url.String())),
 				map[string]interface{}{"status": status})
 		}
 		return nil

@@ -298,7 +298,7 @@ func (c *FeatureHubPollingClient) pollAfter(seen int, resolve func(), reject fun
 			// a concurrent poll (e.g. from ContextChange) can get the same response; only the first stop reports it
 			reason := fherrors.NewStopReason(fherrors.ErrKeyRejected, fmt.Sprintf("status %d: %s", httpErr.StatusCode, httpErr.Message))
 			if c.stopFor(reason) {
-				c.config.ReportStopped(reason, message, map[string]interface{}{"status": httpErr.StatusCode})
+				c.config.ReportStoppedFrom(c.repository, reason, message, map[string]interface{}{"status": httpErr.StatusCode})
 			}
 
 			if reject != nil {
@@ -333,7 +333,7 @@ func (c *FeatureHubPollingClient) pollAfter(seen int, resolve func(), reject fun
 	if c.polling.Stopped() {
 		reason := fherrors.NewStopReason(fherrors.ErrServerRequestedStop, "status 236")
 		if c.stopFor(reason) {
-			c.config.ReportStopped(reason, "The FeatureHub server has requested that we stop polling (236)", map[string]interface{}{"status": 236})
+			c.config.ReportStoppedFrom(c.repository, reason, "The FeatureHub server has requested that we stop polling (236)", map[string]interface{}{"status": 236})
 		}
 
 		if resolve != nil {
@@ -414,7 +414,7 @@ func (c *FeatureHubPollingClient) response(environments []*models.FeatureEnviron
 	if len(environments) == 0 {
 		reason := fherrors.NewStopReason(fherrors.ErrNoEnvironments, "")
 		if c.stopFor(reason) {
-			c.config.ReportStopped(reason, "No environments returned, stopping polling.", nil)
+			c.config.ReportStoppedFrom(c.repository, reason, "No environments returned, stopping polling.", nil)
 		}
 		return
 	}

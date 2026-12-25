@@ -37,6 +37,11 @@ func TestStreamingNeverLogsTheURLOrTheServersText(t *testing.T) {
 			_, _ = io.WriteString(connection, "HTTP/1.1 503 "+r.URL.String()+" hunter2\r\nContent-Type: text/hunter2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 			_ = connection.Close()
 		},
+		"not a stream, with status text": func(w http.ResponseWriter, r *http.Request) {
+			connection, _, _ := w.(http.Hijacker).Hijack()
+			_, _ = io.WriteString(connection, "HTTP/1.1 200 "+r.URL.String()+" hunter2\r\nContent-Type: text/hunter2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			_ = connection.Close()
+		},
 		"not a stream": func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/hunter2")
 		},

@@ -36,15 +36,15 @@ func (e *connectionEvents) reset() {
 	e.happened = nil
 }
 
-// mark records event and tells the listeners, unless it had already happened. It reports whether this was the
-// first time.
-func (r *ClientFeatureHubRepository) markConnectionEvent(event models.ConnectionEvent) bool {
+// markConnectionEvent records event, and returns the function that tells the listeners, which does nothing if it had
+// already happened.
+func (r *ClientFeatureHubRepository) markConnectionEvent(event models.ConnectionEvent) func() {
 	e := &r.connection
 	e.mu.Lock()
 	for _, happened := range e.happened {
 		if happened == event {
 			e.mu.Unlock()
-			return false
+			return func() {}
 		}
 	}
 	e.happened = append(e.happened, event)
@@ -56,10 +56,11 @@ func (r *ClientFeatureHubRepository) markConnectionEvent(event models.Connection
 	}
 	e.mu.Unlock()
 
-	for _, listener := range listeners {
-		r.tellConnectionEvent(listener, event)
+	return func() {
+		for _, listener := range listeners {
+			r.tellConnectionEvent(listener, event)
+		}
 	}
-	return true
 }
 
 // tellConnectionEvent calls a listener, logging rather than passing on a panic:
