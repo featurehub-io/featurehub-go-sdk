@@ -1,0 +1,139 @@
+// Package safe makes text the SDK may log or give the application in an error or event (the protocol's
+// featurehub_edge.request_url.in_logs): never a URL's query, its user and password, or an API key, which other
+// libraries' errors often quote, whole or cut short. Such errors are described by their kind; their text is never used.
+package safe
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"syscall"
+)
+
+// Err is an error whose text is safe. It matches (errors.Is) whatever the error it describes does, such as
+// context.DeadlineExceeded, but never gives the application that error, whose text is not safe.
+type Err struct {
+	message string
+	is      []error
+	cause   error // the error it describes, only to match with errors.Is
+}
+
+func (e *Err) Error() string { return e.message }
+
+// Unwrap returns the plain errors this one stands for:
+func (e *Err) Unwrap() []error { return e.is }
+
+// Is matches what the error it describes does:
+func (e *Err) Is(target error) bool {
+	return e.cause != nil && errors.Is(e.cause, target)
+}
+
+// New makes an error of a message that is known to be safe.
+func New(message string, is ...error) *Err {
+	return &Err{message: message, is: is}
+}
+
+// Error describes an error that came from another library (an HTTP client, a URL parser, a decoder) by what kind it
+// is. One that contains an error made by New, or an SDK error with a SafeText method, is that one. nil is nil.
+func Error(err error) error {
+	if err == nil {
+		return nil
+	}
+	if known, ok := errors.AsType[*Err](err); ok {
+		return known
+	}
+	if known, ok := errors.AsType[interface {
+		error
+		SafeText()
+	}](err); ok {
+		return known
+	}
+
+	described := describe(err)
+	described.cause = err
+	return described
+}
+
+// describe says what kind of error another library's is:
+func describe(err error) *Err {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return New("it timed out", context.DeadlineExceeded)
+	}
+	if timeout, ok := errors.AsType[net.Error](err); ok && timeout.Timeout() {
+		return New("it timed out", context.DeadlineExceeded)
+	}
+	if errors.Is(err, context.Canceled) {
+		return New("it was cancelled", context.Canceled)
+	}
+	if number, ok := errors.AsType[syscall.Errno](err); ok {
+		return New(number.Error(), number) // a constant text: connection refused, ...
+	}
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
+		return New("the host could not be looked up")
+	}
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return New("the server's TLS certificate could not be verified")
+	}
+	if _, ok := errors.AsType[*json.SyntaxError](err); ok {
+		return New("it is not valid JSON")
+	}
+	if _, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
+		return New("its JSON has the wrong shape")
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return New("the connection ended", io.EOF)
+	}
+	if parse, ok := errors.AsType[*url.Error](err); ok {
+		if parse.Op == "parse" {
+			return New("the URL is not valid")
+		}
+		return New(fmt.Sprintf("the request failed (%T)", parse.Err))
+	}
+	return New(fmt.Sprintf("it failed (%T)", err))
+}
+
+// Status describes an HTTP status by its number and its standard text, never the server's own.
+func Status(status int) string {
+	if text := http.StatusText(status); text != "" {
+		return fmt.Sprintf("status %d: %s", status, text)
+	}
+	return fmt.Sprintf("status %d", status)
+}
+
+// URL is a server's address without its query, fragment, user and password. Only for a URL with no API key in its path.
+func URL(raw string) string {
+	raw, _, _ = strings.Cut(raw, "#")
+	raw, _, _ = strings.Cut(raw, "?")
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "(an invalid URL)"
+	}
+	parsed.User = nil
+	return parsed.String()
+}
+
+// Key is a feature's key, if it could be one: a damaged answer can have a URL there.
+func Key(key string) string {
+	for _, c := range []byte(key) {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' && c != '.' && c != '-' {
+			return "(a key with other characters than letters, digits, _, . and -)"
+		}
+	}
+	return key
+}
+
+// FeatureType is a feature's type, if it is one of FeatureHub's:
+func FeatureType(name string) string {
+	switch name {
+	case "BOOLEAN", "STRING", "NUMBER", "JSON":
+		return name
+	}
+	return "an unknown type"
+}

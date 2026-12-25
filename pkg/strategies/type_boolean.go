@@ -1,56 +1,48 @@
 package strategies
 
-import "fmt"
+import "strings"
 
 // TypeBoolean is for true/false values:
 const TypeBoolean = "BOOLEAN"
 
-// Boolean asserts the given parameters then passes on for evaluation:
-func Boolean(conditional string, options []interface{}, value interface{}) (bool, error) {
-
-	// Type assert the value:
-	assertedValue, ok := value.(bool)
-	if !ok {
-		return false, fmt.Errorf("Unable to assert value (%v) as bool", value)
-	}
-
-	// Type assert all of the options:
-	var assertedOptions []bool
-	for _, option := range options {
-		assertedOption, ok := option.(bool)
-		if !ok {
-			return false, fmt.Errorf("Unable to assert value (%v) as bool", option)
+// toBool is a value as a BOOLEAN attribute reads it, and whether it is a boolean: a bool, or the string "true" or
+// "false" in any case. Anything else ("yes", "1", " true", a number) is not one.
+func toBool(value interface{}) (result, ok bool) {
+	switch v := value.(type) {
+	case bool:
+		return v, true
+	case string:
+		switch strings.ToLower(v) {
+		case "true":
+			return true, true
+		case "false":
+			return false, true
 		}
-		assertedOptions = append(assertedOptions, assertedOption)
 	}
-
-	return evaluateBoolean(conditional, assertedOptions, assertedValue), nil
+	return false, false
 }
 
-// evaluateBoolean makes evaluations for TypeBoolean values:
-func evaluateBoolean(conditional string, options []bool, value bool) bool {
-
-	switch conditional {
-
-	case ConditionalEquals:
-		// Return true if the value is equal to any of the options:
-		for _, option := range options {
-			if value == option {
-				return true
-			}
-		}
-		return false
-
-	case ConditionalNotEquals:
-		// Return false if the value is equal to any of the options:
-		for _, option := range options {
-			if value == option {
-				return false
-			}
-		}
-		return true
-
-	default:
-		return false
+// Boolean matches a BOOLEAN attribute (rollout-strategies.yaml matchers.BOOLEAN): EQUALS and NOT_EQUALS compare the
+// supplied value with the FIRST option that is a boolean (the rest are ignored), both read by toBool. A supplied
+// value that is not a boolean, no boolean options, or any other conditional, never matches (NOT_EQUALS included).
+// It never returns an error.
+func Boolean(conditional string, options []interface{}, value interface{}) (bool, error) {
+	supplied, ok := toBool(value)
+	if !ok {
+		return false, nil
 	}
+	for _, option := range options {
+		first, ok := toBool(option)
+		if !ok {
+			continue
+		}
+		switch conditional {
+		case ConditionalEquals:
+			return supplied == first, nil
+		case ConditionalNotEquals:
+			return supplied != first, nil
+		}
+		return false, nil
+	}
+	return false, nil
 }

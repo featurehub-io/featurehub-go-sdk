@@ -6,74 +6,66 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestStringTypeAssertion(t *testing.T) {
-	_, err := String(ConditionalEquals, []interface{}{123, false}, "string")
-	assert.Error(t, err)
-
-	_, err = String(ConditionalEquals, []interface{}{"string"}, 9)
-	assert.Error(t, err)
-
-	_, err = String(ConditionalEquals, []interface{}{"string"}, "string")
-	assert.NoError(t, err)
+// rollout-strategies.yaml matchers.STRING: ANY value, except NOT_EQUALS and EXCLUDES (none).
+func TestString(t *testing.T) {
+	shops := []interface{}{"kwong pastry", "omu&co"}
+	for _, c := range []struct {
+		conditional string
+		options     []interface{}
+		value       interface{}
+		result      bool
+	}{
+		{ConditionalEquals, shops, "omu&co", true},
+		{ConditionalEquals, shops, "chago", false},
+		{ConditionalNotEquals, shops, "omu&co", false},
+		{ConditionalNotEquals, shops, "chago", true},
+		{ConditionalNotEquals, []interface{}{}, "chago", true},
+		{ConditionalEndsWith, []interface{}{"pastry", "co"}, "kwong pastry", true},
+		{ConditionalEndsWith, []interface{}{"pastry", "co"}, "char-siu", false},
+		{ConditionalStartsWith, []interface{}{"kwong", "omu"}, "omu&co", true},
+		{ConditionalStartsWith, []interface{}{"kwong", "omu"}, "tofu", false},
+		// compared with ANY value
+		{ConditionalLess, []interface{}{"juad", "orm"}, "ling", true},
+		{ConditionalLess, []interface{}{"juad", "orm"}, "uni", false},
+		{ConditionalLessEquals, []interface{}{"juad", "orm"}, "orm", true},
+		{ConditionalGreater, []interface{}{"juad", "orm"}, "ling", true},
+		{ConditionalGreater, []interface{}{"juad", "orm"}, "fiona", false},
+		{ConditionalGreaterEquals, []interface{}{"juad", "orm"}, "juad", true},
+		{ConditionalGreater, []interface{}{"a", "b"}, "A", false},
+		{ConditionalIncludes, []interface{}{"pastry", "siu"}, "char-siu", true},
+		{ConditionalIncludes, []interface{}{"pastry", "siu"}, "tofu", false},
+		{ConditionalExcludes, []interface{}{"pastry", "siu"}, "tofu", true},
+		{ConditionalExcludes, []interface{}{"pastry", "siu"}, "char-siu", false},
+		{ConditionalExcludes, []interface{}{}, "tofu", true},
+		{ConditionalRegex, []interface{}{"^(ling|orm)$"}, "orm", true},
+		{ConditionalRegex, []interface{}{"wonder"}, "always wonder", true},
+		{ConditionalRegex, []interface{}{"^silent"}, "keep silent", false},
+		{ConditionalRegex, []interface{}{"("}, "(", false},
+		// ECMAScript regular expressions: lookaround, and \d and \b as in JavaScript
+		{ConditionalRegex, []interface{}{"kwong(?= pastry)"}, "kwong pastry", true},
+		{ConditionalRegex, []interface{}{"(?<=omu&)co"}, "omu&co", true},
+		{ConditionalRegex, []interface{}{"(?<!lingling )kwong"}, "lingling kwong", false},
+		{ConditionalRegex, []interface{}{`\bsilent\b`}, "keep silent", true},
+		{ConditionalRegex, []interface{}{`\d{2}`}, "๒๘", false},
+		{ConditionalEquals, []interface{}{"หลิงหลิง"}, "หลิงหลิง", true},
+		// values that aren't strings are compared as JavaScript writes them
+		{ConditionalEquals, []interface{}{28.0, true}, "28", true},
+		{ConditionalEquals, []interface{}{"true"}, true, true},
+		{ConditionalEquals, []interface{}{nil, "uni"}, "uni", true},
+		{ConditionalEquals, []interface{}{""}, "", true},
+	} {
+		result, err := String(c.conditional, c.options, c.value)
+		assert.NoError(t, err)
+		assert.Equal(t, c.result, result, "%s %v against %#v", c.conditional, c.options, c.value)
+	}
 }
 
-func TestStringEquals(t *testing.T) {
-	assert.True(t, evaluateString(ConditionalEquals, []string{"blue", "green"}, "blue"))
-	assert.False(t, evaluateString(ConditionalEquals, []string{"blue", "green"}, "yellow"))
-}
-
-func TestStringNotEquals(t *testing.T) {
-	assert.False(t, evaluateString(ConditionalNotEquals, []string{"blue", "green"}, "blue"))
-	assert.True(t, evaluateString(ConditionalNotEquals, []string{"blue", "green"}, "yellow"))
-}
-
-func TestStringEndsWith(t *testing.T) {
-	assert.True(t, evaluateString(ConditionalEndsWith, []string{"lue", "reen"}, "blue"))
-	assert.False(t, evaluateString(ConditionalEndsWith, []string{"lue", "reen"}, "yellow"))
-}
-
-func TestStringStartsWith(t *testing.T) {
-	assert.True(t, evaluateString(ConditionalStartsWith, []string{"blu", "gre"}, "blue"))
-	assert.False(t, evaluateString(ConditionalStartsWith, []string{"blu", "gre"}, "yellow"))
-}
-
-func TestStringLess(t *testing.T) {
-	assert.False(t, evaluateString(ConditionalLess, []string{"blue", "green"}, "orange"))
-	assert.False(t, evaluateString(ConditionalLess, []string{"blue", "green"}, "brown"))
-	assert.True(t, evaluateString(ConditionalLess, []string{"blue", "green"}, "aquamarine"))
-}
-
-func TestStringLessEquals(t *testing.T) {
-	assert.False(t, evaluateString(ConditionalLessEquals, []string{"blue", "green"}, "orange"))
-	assert.True(t, evaluateString(ConditionalLessEquals, []string{"blue", "green"}, "blue"))
-	assert.True(t, evaluateString(ConditionalLessEquals, []string{"blue", "green"}, "aquamarine"))
-}
-
-func TestStringGreater(t *testing.T) {
-	assert.True(t, evaluateString(ConditionalGreater, []string{"blue", "green"}, "orange"))
-	assert.False(t, evaluateString(ConditionalGreater, []string{"blue", "green"}, "brown"))
-	assert.False(t, evaluateString(ConditionalGreater, []string{"blue", "green"}, "blue"))
-}
-
-func TestStringGreaterEquals(t *testing.T) {
-	assert.True(t, evaluateString(ConditionalGreaterEquals, []string{"blue", "green"}, "orange"))
-	assert.False(t, evaluateString(ConditionalGreaterEquals, []string{"blue", "green"}, "brown"))
-	assert.True(t, evaluateString(ConditionalGreaterEquals, []string{"blue", "green"}, "green"))
-}
-
-func TestStringExcludes(t *testing.T) {
-	assert.True(t, evaluateString(ConditionalExcludes, []string{"blue", "green"}, "orange"))
-	assert.False(t, evaluateString(ConditionalExcludes, []string{"blue", "green"}, "something green in colour"))
-	assert.True(t, evaluateString(ConditionalExcludes, []string{"blue", "green"}, "yellow"))
-}
-
-func TestStringIncludes(t *testing.T) {
-	assert.False(t, evaluateString(ConditionalIncludes, []string{"blue", "green"}, "orange"))
-	assert.True(t, evaluateString(ConditionalIncludes, []string{"blue", "green"}, "something green in colour"))
-	assert.False(t, evaluateString(ConditionalIncludes, []string{"blue", "green"}, "yellow"))
-}
-
-func TestStringRegex(t *testing.T) {
-	assert.True(t, evaluateString(ConditionalRegex, []string{"fo."}, "a quick brown fox jumped over the lazy dog"))
-	assert.False(t, evaluateString(ConditionalRegex, []string{"bear."}, "something green in colour"))
+// js_conversions.string_compare: UTF-16 code unit order, which puts a character above U+FFFF (a surrogate pair)
+// before one from U+E000 to U+FFFF, where UTF-8 byte order puts it after.
+func TestStringsCompareByUTF16CodeUnit(t *testing.T) {
+	assert.Equal(t, -1, compareStrings("😀", "Ａ"))
+	assert.Equal(t, 1, compareStrings("Ａ", "😀"))
+	assert.Equal(t, -1, compareStrings("A", "a"))
+	assert.Equal(t, 0, compareStrings("鄺玲玲", "鄺玲玲"))
+	assert.Equal(t, -1, compareStrings("ling", "lingling"))
 }

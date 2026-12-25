@@ -1,37 +1,36 @@
 package strategies
 
-import (
-	"fmt"
-	"time"
-)
+import "time"
 
 // TypeDateTime is for DATETIME values (eg "YYYY-MM-DDTHH:MM:SSZ"):
 const TypeDateTime = "DATETIME"
 
-// DateTime asserts the given parameters then passes on for evaluation:
+// DateTime matches a DATETIME attribute (rollout-strategies.yaml matchers.DATETIME): the supplied value, a
+// time.Time or an ISO-8601 date or date-time string (no offset meaning UTC), is compared to the second as
+// YYYY-MM-DDTHH:MM:SSZ with the options as STRING compares them: each normalised the same way when it is a
+// date-time, and as JSToString writes it otherwise. A supplied value that is not a date-time never matches. It
+// never returns an error.
 func DateTime(conditional string, options []interface{}, value interface{}) (bool, error) {
-
-	// Type assert the value:
-	assertedValue, ok := value.(string)
+	supplied, ok := ParseISODateTime(value)
 	if !ok {
-		return false, fmt.Errorf("Unable to assert value (%v) as string", value)
+		return false, nil
 	}
-
-	// The user context can specify "now" as a datetime string:
-	if assertedValue == "now" {
-		assertedValue = time.Now().Format("2006-01-02T15:04:05Z")
-	}
-
-	// Type assert all of the options:
-	var assertedOptions []string
+	values := make([]string, 0, len(options))
 	for _, option := range options {
-		assertedOption, ok := option.(string)
-		if !ok {
-			return false, fmt.Errorf("Unable to assert value (%v) as string", option)
+		if t, isTime := ParseISODateTime(option); isTime {
+			values = append(values, isoSeconds(t))
+		} else if option != nil {
+			values = append(values, JSToString(option))
 		}
-		assertedOptions = append(assertedOptions, assertedOption)
 	}
+	return matchString(conditional, values, isoSeconds(supplied)), nil
+}
 
-	// The string evaluations are fine for TypeDateTime:
-	return evaluateString(conditional, assertedOptions, assertedValue), nil
+// NowFor is the value a DATE or DATETIME attribute uses when the context does not supply one: today's UTC date, or
+// the time now to the second (rollout-strategies.yaml algorithm.attributes_match).
+func NowFor(attributeType string, now time.Time) string {
+	if attributeType == TypeDate {
+		return isoDate(now)
+	}
+	return isoSeconds(now)
 }
