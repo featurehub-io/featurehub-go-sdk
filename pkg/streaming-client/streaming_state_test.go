@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/core"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

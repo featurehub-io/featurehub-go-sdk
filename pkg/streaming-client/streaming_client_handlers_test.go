@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/core"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 )
@@ -38,6 +38,9 @@ func TestStreamingClientHandlers(t *testing.T) {
 		logger:        logger,
 		repository:    repository,
 	}
+
+	// Load the mock stream up with a "features" event, which comes first:
+	client.events <- &testEvent{data: `[]`, event: "features"}
 
 	// Load the mock stream up with a "feature" event:
 	client.events <- &testEvent{
@@ -85,7 +88,7 @@ func TestStreamingClientHandlers(t *testing.T) {
 	assert.Nil(t, deletedFeature)
 	assert.Contains(t, logBuffer.String(), "Deleted a feature")
 
-	// The first feature made the repository ready:
+	// The full set made the repository ready:
 	assert.True(t, repository.IsReady())
 	assert.Contains(t, logBuffer.String(), "Repository is ready")
 

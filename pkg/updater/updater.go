@@ -19,7 +19,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/safe"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 )
 
 // DefaultTimeout is how long an update may take, by default, before it fails.
@@ -108,7 +109,8 @@ type Result struct {
 	Status int
 	// RetryAfter is, for Unavailable, when to try again, if Edge said (its Retry-After); zero otherwise.
 	RetryAfter time.Duration
-	// Err is the error for a Failed update without a status (or an update that could not be sent).
+	// Err is the error for a Failed update without a status (or an update that could not be sent). It never has the URL,
+	// or the API key, in it.
 	Err error
 }
 
@@ -158,6 +160,7 @@ type FeatureUpdater struct {
 	apiKey  string
 	headers map[string]string
 	client  *http.Client
+	timeout *time.Duration // set with WithTimeout
 }
 
 // Option configures a FeatureUpdater.
@@ -177,14 +180,20 @@ func WithHeaders(headers map[string]string) Option {
 	}
 }
 
-// WithTimeout sets how long an update may take before it fails (DefaultTimeout by default).
+// WithTimeout sets how long an update may take before it fails (DefaultTimeout by default). It is the updater's own: a
+// client given with WithHTTPClient is not changed.
 func WithTimeout(timeout time.Duration) Option {
-	return func(u *FeatureUpdater) { u.client.Timeout = timeout }
+	return func(u *FeatureUpdater) { u.timeout = &timeout }
 }
 
-// WithHTTPClient makes the requests with client (its Timeout is then the update timeout).
+// WithHTTPClient makes the requests with client (nil for the default). Its Timeout is then the update timeout, unless
+// WithTimeout is used too.
 func WithHTTPClient(client *http.Client) Option {
-	return func(u *FeatureUpdater) { u.client = client }
+	return func(u *FeatureUpdater) {
+		if client != nil {
+			u.client = client
+		}
+	}
 }
 
 // New makes an updater for the environment of apiKey (client- or server-evaluated), on the Edge at host. A query
@@ -205,6 +214,11 @@ func New(host, apiKey string, options ...Option) (*FeatureUpdater, error) {
 	for _, option := range options {
 		option(u)
 	}
+	if u.timeout != nil {
+		own := *u.client // a copy, as the application's client may be used for other things
+		own.Timeout = *u.timeout
+		u.client = &own
+	}
 	return u, nil
 }
 
@@ -223,7 +237,7 @@ func (u *FeatureUpdater) Update(ctx context.Context, featureKey string, update U
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u.URL(featureKey), bytes.NewReader(body))
 	if err != nil {
-		return Result{Outcome: Failed, Err: err}
+		return Result{Outcome: Failed, Err: safe.Error(err)}
 	}
 	for name, value := range u.headers {
 		if !models.ProtocolHeader(name) {
@@ -234,7 +248,7 @@ func (u *FeatureUpdater) Update(ctx context.Context, featureKey string, update U
 
 	resp, err := u.client.Do(req)
 	if err != nil {
-		return Result{Outcome: Failed, Err: err}
+		return Result{Outcome: Failed, Err: safe.Error(err)} // (an HTTP client's error quotes the URL, API key included)
 	}
 	defer resp.Body.Close()
 

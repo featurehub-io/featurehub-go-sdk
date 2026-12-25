@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/sirupsen/logrus"
 )

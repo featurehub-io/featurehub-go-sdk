@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/core"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
 	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -37,12 +37,12 @@ func TestAContextChangeForgetsTheETag(t *testing.T) {
 	seen(1)
 
 	provider.WithWaitForData(100 * time.Millisecond)
-	assert.Error(t, provider.init(t, "orm", map[string]any{"country": "au"}), "its request fails")
+	assert.Error(t, provider.init(t, "ling", map[string]any{"country": "au"}), "its request fails")
 	seen(2)
 	time.Sleep(50 * time.Millisecond)
 	seen(2)
 
-	// back to Ling, whose features were the last fetched
+	// back to the first context, whose features were the last fetched
 	require.NoError(t, provider.init(t, "ling", nz))
 	seen(3)
 	assert.Empty(t, recorder.seen()[2].ifNoneMatch)
@@ -62,10 +62,10 @@ func TestAContextWhoseRequestFailedCanBeAskedForAgain(t *testing.T) {
 	provider := newSnapshotProvider(t, core.SnapshotOptions{URL: ts.URL + "/features", SendContext: true}, false, 0)
 	require.NoError(t, provider.init(t, "ling", map[string]any{"country": "nz"}))
 	provider.WithWaitForData(time.Second)
-	assert.Error(t, provider.init(t, "orm", map[string]any{"country": "au"}))
-	require.NoError(t, provider.init(t, "orm", map[string]any{"country": "au"}))
+	assert.Error(t, provider.init(t, "ling", map[string]any{"country": "au"}))
+	require.NoError(t, provider.init(t, "ling", map[string]any{"country": "au"}))
 	assert.Len(t, recorder.seen(), 3)
-	assert.Equal(t, "blue", provider.colour(map[string]any{openfeature.TargetingKey: "orm", "country": "au"}))
+	assert.Equal(t, "blue", provider.colour(map[string]any{openfeature.TargetingKey: "ling", "country": "au"}))
 }
 
 // The protocol's bounded-waits check: a server that never answers, with no request timeout.

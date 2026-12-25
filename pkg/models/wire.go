@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/strategies"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/strategies"
 )
 
 // WireValue is how an attribute value is written when it is sent (as a query parameter or in the x-featurehub

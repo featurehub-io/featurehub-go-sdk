@@ -3,7 +3,7 @@ package models
 import (
 	"testing"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/strategies"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/strategies"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/twmb/murmur3"

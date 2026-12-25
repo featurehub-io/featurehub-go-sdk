@@ -7,8 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/safe"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/launchdarkly/eventsource"
 	"github.com/sirupsen/logrus"
 )
@@ -27,6 +28,8 @@ import (
 //
 // (The server tells a streaming client to stop with an edge.stale config event, not a 236 status, which only
 // polling gets.)
+//
+// What is logged or reported never has the URL (the API key is in it) or the server's answer (see safeError).
 func (c *StreamingClient) handleStreamError(err error) eventsource.StreamErrorHandlerResult {
 	closeNow := eventsource.StreamErrorHandlerResult{CloseNow: true}
 
@@ -37,7 +40,7 @@ func (c *StreamingClient) handleStreamError(err error) eventsource.StreamErrorHa
 	// a connection that ended within the short-connection threshold is a failure whatever it delivered (its bye
 	// included): the reset its events earned has been dropped
 	if c.tracker != nil && c.tracker.connectionEnded() {
-		c.logger.WithError(err).Debug("The streaming connection ended within the short-connection threshold of its request")
+		c.logger.WithError(safeError(err)).Debug("The streaming connection ended within the short-connection threshold of its request")
 	}
 
 	subscriptionErr, stop := c.stopStatus(err)
@@ -59,7 +62,7 @@ func (c *StreamingClient) handleStreamError(err error) eventsource.StreamErrorHa
 	if attempt == 1 && c.repository != nil && !c.repository.IsReady() {
 		level = logrus.WarnLevel // the application has no features meanwhile
 	}
-	c.logger.WithError(err).WithField("attempt", attempt).WithField("delay", delay).Log(level, "Error from SSE stream, reconnecting")
+	c.logger.WithError(safeError(err)).WithField("attempt", attempt).WithField("delay", delay).Log(level, "Error from SSE stream, reconnecting")
 
 	// the library then waits its own delay, which is the server's retry: delay if it sent one (else zero)
 	wait := time.NewTimer(max(delay-serverRetry, 0))
@@ -90,22 +93,23 @@ func (c *StreamingClient) stopForStatus(subscriptionErr eventsource.Subscription
 	if subscriptionErr.Code < 400 || subscriptionErr.Code >= 500 {
 		reasonType, message = errors.ErrReconnectGaveUp, "The FeatureHub server sent a status the reconnect policy does not retry, stopping"
 	}
-	reason := errors.NewStopReason(reasonType, fmt.Sprintf("status %d: %s", subscriptionErr.Code, subscriptionErr.Message))
+	reason := errors.NewStopReason(reasonType, safe.Status(subscriptionErr.Code))
 	if !c.stop(reason) {
 		return // already stopped (e.g. closed while this error was being handled), so this did not stop it
 	}
-	details := map[string]interface{}{"status": subscriptionErr.Code, "message": subscriptionErr.Message}
+	details := map[string]interface{}{"status": subscriptionErr.Code, "message": safe.Status(subscriptionErr.Code)}
 	c.reportFatalError(reason, message, details)
 }
 
 // stopGivingUp stops the client for good once the reconnect policy's attempts have all failed, and reports it:
 // nothing will reconnect, so it is a permanent failure, not a lost connection.
 func (c *StreamingClient) stopGivingUp(err error, attempts int) {
-	reason := errors.NewStopReason(errors.ErrReconnectGaveUp, fmt.Sprintf("%d attempts failed, the last: %v", attempts, err))
+	last := safeError(err).Error()
+	reason := errors.NewStopReason(errors.ErrReconnectGaveUp, fmt.Sprintf("%d attempts failed, the last: %s", attempts, last))
 	if !c.stop(reason) {
 		return
 	}
-	c.reportFatalError(reason, "Could not reconnect to the FeatureHub server, stopping", map[string]interface{}{"attempts": attempts, "error": err.Error()})
+	c.reportFatalError(reason, "Could not reconnect to the FeatureHub server, stopping", map[string]interface{}{"attempts": attempts, "error": last})
 }
 
 // retrySetter is an event that may carry an SSE retry: field (in milliseconds; the library's events do):
@@ -162,7 +166,7 @@ func (c *StreamingClient) applyEvent(event eventsource.Event) bool {
 	// An error event is ignored, as the protocol says: failures to connect are told apart by their status in
 	// handleStreamError, and the server stops the client with a failure event:
 	case models.SSEError:
-		c.logger.WithField("event", event.Event()).WithField("data", event.Data()).Debug("Ignored an SSE error event")
+		c.logger.WithField("event", event.Event()).Debug("Ignored an SSE error event")
 
 	// FeatureHub configuration events:
 	case models.FHConfig:
@@ -173,7 +177,7 @@ func (c *StreamingClient) applyEvent(event eventsource.Event) bool {
 		feature := &models.FeatureState{}
 		// (null would decode to nothing, without an error)
 		if err := json.Unmarshal([]byte(event.Data()), feature); err != nil || strings.TrimSpace(event.Data()) == "null" {
-			c.logger.WithError(err).WithField("event", event.Event()).Error("Error unmarshaling SSE payload")
+			c.logger.WithError(safe.Error(err)).WithField("event", event.Event()).Error("Error unmarshaling SSE payload")
 			return false
 		}
 
@@ -189,7 +193,7 @@ func (c *StreamingClient) applyEvent(event eventsource.Event) bool {
 	case models.FHFeature:
 		feature, err := models.DecodeFeature([]byte(event.Data()))
 		if err != nil {
-			c.logger.WithError(err).WithField("event", event.Event()).Error("Error unmarshaling SSE payload")
+			c.logger.WithError(safe.Error(err)).WithField("event", event.Event()).Error("Error unmarshaling SSE payload")
 			return false
 		}
 		if feature == nil {
@@ -205,7 +209,7 @@ func (c *StreamingClient) applyEvent(event eventsource.Event) bool {
 	case models.FHFeatures:
 		features, err := models.DecodeFeatures([]byte(event.Data()))
 		if err != nil {
-			c.logger.WithError(err).WithField("event", event.Event()).Error("Error unmarshaling SSE payload")
+			c.logger.WithError(safe.Error(err)).WithField("event", event.Event()).Error("Error unmarshaling SSE payload")
 			return false
 		}
 
@@ -217,22 +221,21 @@ func (c *StreamingClient) applyEvent(event eventsource.Event) bool {
 
 	// Everything else just gets logged:
 	default:
-		c.logger.WithField("event", event.Event()).Trace("Received SSE event")
+		c.logger.WithField("event", safe.Key(event.Event())).Trace("Received SSE event")
 	}
 	return true
 }
 
 // stopForEvent stops the client for good after a failure event from the server - it disconnects and
-// never reconnects - and reports it as a fatal error:
+// never reconnects - and reports it as a fatal error (without the event's data, which can be anything):
 func (c *StreamingClient) stopForEvent(event eventsource.Event, message string) {
-	reason := errors.NewStopReason(errors.ErrServerError, fmt.Sprintf("%s event: %s", event.Event(), event.Data()))
+	reason := errors.NewStopReason(errors.ErrServerError, event.Event()+" event")
 	if !c.stop(reason) {
 		return // already stopped (e.g. closed, or by an earlier event), so this did not stop it
 	}
 
 	details := map[string]interface{}{
-		"event":   event.Event(),
-		"message": event.Data(),
+		"event": event.Event(),
 	}
 	c.reportFatalError(reason, message, details)
 }
@@ -242,7 +245,7 @@ func (c *StreamingClient) handleFHConfigEvent(event eventsource.Event) {
 	// Unmarshal the event payload:
 	configEvent := new(models.ConfigEvent)
 	if err := json.Unmarshal([]byte(event.Data()), configEvent); err != nil {
-		c.logger.WithError(err).WithField("event", "config").Error("Error unmarshaling SSE payload")
+		c.logger.WithError(safe.Error(err)).WithField("event", "config").Error("Error unmarshaling SSE payload")
 	}
 
 	// Handle "edge.stale" config:

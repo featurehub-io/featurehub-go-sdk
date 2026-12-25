@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/launchdarkly/eventsource"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -48,13 +48,15 @@ func TestOnlyTheFirstErrorEventCallsFatalHandler(t *testing.T) {
 	client.isRunning.Store(true)
 
 	client.stopForEvent(&testEvent{event: string(models.FHFailure), data: "first"}, "failure")
+	first := client.StopReason()
 	client.stopForEvent(&testEvent{event: string(models.FHFailure), data: "second"}, "failure")
 
 	assert.Eventually(t, func() bool { return calls.Load() >= 1 }, 2*time.Second, 10*time.Millisecond)
 	time.Sleep(50 * time.Millisecond) // handlers run on their own goroutines - give a second one time to show up
 	assert.Equal(t, int32(1), calls.Load())
 	assert.ErrorIs(t, client.StopReason(), errors.ErrServerError)
-	assert.Contains(t, client.StopReason().Error(), "first")
+	assert.Same(t, first, client.StopReason())
+	assert.NotContains(t, first.Error(), "first", "the event's data can be anything, so it is not repeated")
 }
 
 func TestStoppedClientAlwaysHasItsReason(t *testing.T) {

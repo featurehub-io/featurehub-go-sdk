@@ -48,7 +48,7 @@ func TestNothingConnectsAfterShutdown(t *testing.T) {
 			requests := server.requests.Load()
 
 			config.BooleanEvaluation(t.Context(), "tofu", false, nil)
-			config.BooleanEvaluation(t.Context(), "tofu", false, openfeature.FlattenedContext{openfeature.TargetingKey: "orm"})
+			config.BooleanEvaluation(t.Context(), "tofu", false, openfeature.FlattenedContext{openfeature.TargetingKey: "ling"})
 			assert.Error(t, config.Init(openfeature.NewEvaluationContext("ling", nil)))
 			time.Sleep(outageInterval + time.Second)
 			assert.Equal(t, requests, server.requests.Load())

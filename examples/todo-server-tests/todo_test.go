@@ -29,10 +29,10 @@ import (
 	"testing"
 	"time"
 
-	client "github.com/featurehub-io/featurehub-go-sdk"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/core"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/updater"
+	client "github.com/featurehub-io/featurehub-go-sdk/v2"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/updater"
 	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/sirupsen/logrus"
 )

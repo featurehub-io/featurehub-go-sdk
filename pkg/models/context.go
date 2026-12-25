@@ -6,7 +6,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/strategies"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/strategies"
 )
 
 // Context defines metadata for the client:
@@ -49,7 +49,6 @@ func (c *Context) ForPercentage(key string) string {
 	if value, ok := c.Attribute(key); ok && jsTruthy(value) {
 		retVal = strings.Join(WireValues(value), ",")
 	}
-	logger.Tracef("context percent: for key `%s` the value is `%s`", key, retVal)
 	return retVal
 }
 

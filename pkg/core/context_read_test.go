@@ -16,9 +16,9 @@ func TestAReadNeverGetsAnotherContextsValue(t *testing.T) {
 	until := time.Now().Add(2 * time.Second)
 	var reads sync.WaitGroup
 	for i := range 16 {
-		evaluationContext, header := lingContext, lingHeader
+		evaluationContext, header := thailandContext, thailandHeader
 		if i%2 == 1 {
-			evaluationContext, header = ormContext, ormHeader
+			evaluationContext, header = laosContext, laosHeader
 		}
 		reads.Go(func() {
 			for time.Now().Before(until) {

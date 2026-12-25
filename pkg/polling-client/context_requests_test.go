@@ -9,15 +9,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/core"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 const (
-	lingHeader = "userkey=ling"
-	ormHeader  = "userkey=orm"
+	// the contexts of the client's one user, whose plan may change
+	freeHeader = "plan=free,userkey=ling"
+	paidHeader = "plan=paid,userkey=ling"
 )
 
 // contextServer is FeatureHub for a server-evaluated key: "dessert" is the context's header, always at version 1
@@ -71,17 +72,17 @@ func TestAnOldContextsETagIsNotSentForTheNewOne(t *testing.T) {
 	var client *FeatureHubPollingClient
 	server := &contextServer{answer: func(n int, _ http.ResponseWriter, _ *http.Request) bool {
 		if n == 1 {
-			client.polling.AttributeHeader(ormHeader) // the context changes while Ling's request is in flight
+			client.polling.AttributeHeader(paidHeader) // the context changes while the free plan's request is in flight
 		}
 		return false
 	}}
 	client, repo := pollingClientFor(t, server.start(t), true, 0)
-	client.polling.AttributeHeader(lingHeader)
+	client.polling.AttributeHeader(freeHeader)
 
 	require.NoError(t, client.polling.Poll())
 
-	assert.Equal(t, []string{lingHeader + " ", ormHeader + " "}, server.seen())
-	assert.Equal(t, ormHeader, dessert(repo))
+	assert.Equal(t, []string{freeHeader + " ", paidHeader + " "}, server.seen())
+	assert.Equal(t, paidHeader, dessert(repo))
 }
 
 // Whatever the old context's request came to, the new context's is made: its change joined the poll in flight, and
@@ -92,15 +93,15 @@ func TestAFailedPollForAnOldContextIsStillRepeatedForTheNewOne(t *testing.T) {
 		if n > 1 {
 			return false
 		}
-		client.polling.AttributeHeader(ormHeader)
+		client.polling.AttributeHeader(paidHeader)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return true
 	}}
 	client, repo := pollingClientFor(t, server.start(t), true, 0)
-	client.polling.AttributeHeader(lingHeader)
+	client.polling.AttributeHeader(freeHeader)
 
 	require.NoError(t, client.polling.Poll())
-	assert.Equal(t, ormHeader, dessert(repo))
+	assert.Equal(t, paidHeader, dessert(repo))
 }
 
 // Features that couldn't be read have not been received, so their ETag isn't kept: a 304 would lose them.
@@ -112,12 +113,12 @@ func TestAnUnreadableBodyLeavesNoETag(t *testing.T) {
 		return n == 1
 	}}
 	client, repo := pollingClientFor(t, server.start(t), true, 0)
-	client.polling.AttributeHeader(lingHeader)
+	client.polling.AttributeHeader(freeHeader)
 
 	require.Error(t, client.polling.Poll())
 	require.NoError(t, client.polling.Poll())
-	assert.Equal(t, []string{lingHeader + " ", lingHeader + " "}, server.seen())
-	assert.Equal(t, lingHeader, dessert(repo))
+	assert.Equal(t, []string{freeHeader + " ", freeHeader + " "}, server.seen())
+	assert.Equal(t, freeHeader, dessert(repo))
 }
 
 // The protocol's same-context-asked-again check (polling_transport.context_changed.same_context), polling once:
@@ -137,35 +138,35 @@ func TestAskingForTheSameContextAgain(t *testing.T) {
 	requests := func(n int) func() bool {
 		return func() bool { return len(server.seen()) == n && !client.polling.Busy() }
 	}
-	client.ContextChange(lingHeader)
+	client.ContextChange(freeHeader)
 	require.Eventually(t, requests(1), 2*time.Second, time.Millisecond)
 
-	// Orm's request fails, and nothing asks again by itself
-	client.ContextChange(ormHeader)
+	// the paid plan's request fails, and nothing asks again by itself
+	client.ContextChange(paidHeader)
 	require.Eventually(t, requests(2), 2*time.Second, time.Millisecond)
 	require.NoError(t, client.Poll())
 	time.Sleep(50 * time.Millisecond)
 	assert.Len(t, server.seen(), 2)
 
 	// asked again, it is requested again: once, however often it is asked for meanwhile
-	client.ContextChange(ormHeader)
+	client.ContextChange(paidHeader)
 	require.Eventually(t, func() bool { return len(server.seen()) == 3 }, 2*time.Second, time.Millisecond)
-	client.ContextChange(ormHeader)
+	client.ContextChange(paidHeader)
 	close(release)
-	require.Eventually(t, func() bool { return dessert(repo) == ormHeader }, 2*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return dessert(repo) == paidHeader }, 2*time.Second, time.Millisecond)
 
 	// and once its features are held there is nothing to do
-	client.ContextChange(ormHeader)
+	client.ContextChange(paidHeader)
 	time.Sleep(50 * time.Millisecond)
-	assert.Equal(t, []string{lingHeader + " ", ormHeader + " ", ormHeader + " "}, server.seen())
+	assert.Equal(t, []string{freeHeader + " ", paidHeader + " ", paidHeader + " "}, server.seen())
 }
 
 // Entries that aren't valid features are left out of a poll's response:
 func TestAPollSkipsAFeatureWithoutAVersion(t *testing.T) {
 	client, repo := pollingClientFor(t, (&contextServer{}).start(t), true, 0)
-	client.polling.AttributeHeader(lingHeader)
+	client.polling.AttributeHeader(freeHeader)
 	require.NoError(t, client.polling.Poll())
-	assert.Equal(t, lingHeader, dessert(repo))
+	assert.Equal(t, freeHeader, dessert(repo))
 	_, _, _, err := repo.GetFeature(context.Background(), "char-siu")
 	assert.Error(t, err)
 }

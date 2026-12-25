@@ -9,9 +9,10 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/interfaces"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/safe"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/interfaces"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/open-feature/go-sdk/openfeature"
 )
 
@@ -46,15 +47,19 @@ func (c *Config) Init(evaluationContext openfeature.EvaluationContext) error {
 
 // InitWithContext implements openfeature.ContextAwareStateHandler. OpenFeature calls it when the provider is
 // registered. It connects to FeatureHub and waits for the first features: until ctx is done, for at most
-// WithWaitForData if it is set (connecting included). For a server-evaluated SDK key (one without a "*"), the
+// WithWaitForData if it is set (connecting included). With a polling interval of 0 it fails as soon as its one request
+// has, as nothing asks again. For a server-evaluated SDK key (one without a "*"), the
 // evaluation context given (OpenFeature's global context when the provider is registered) is sent to the server,
 // which evaluates the features for it. Such a key is for one user, one provider and one context, never more. It is the
-// provider's one active context: an evaluation with another context changes it, and
-// waits for that context's features (see resolve).
+// provider's one active context: an evaluation with other attributes for the same user changes it, and
+// waits for that context's features (see resolve). A context with another user key is refused, with an INVALID_CONTEXT
+// error, and the provider goes on serving its user. One with no user key doesn't say who the user is: the first
+// evaluation does.
 //
 // It fails with a PROVIDER_FATAL error if FeatureHub stops the connection for good (e.g. the SDK key is rejected)
-// or the config is invalid or shut down. If the features just have not arrived in time, it fails with an ordinary
-// error, and the provider emits PROVIDER_READY when they do.
+// or the config is invalid or shut down (a new provider is then needed). If the features just have not arrived in time,
+// or ctx is cancelled, it fails with an ordinary error, the connection carries on, and the provider emits PROVIDER_READY
+// when they do.
 func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeature.EvaluationContext) error {
 	start := time.Now()
 	defer c.initStarted()()
@@ -65,8 +70,7 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 		return initError(err)
 	}
 
-	var header *string
-	var attributes map[string][]string
+	var sent *sentContext
 	if !c.ClientEvaluated() {
 		fhContext, err := mapEvaluationContext(evaluationContext.TargetingKey(), evaluationContext.Attributes())
 		if err != nil {
@@ -75,18 +79,17 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 				cause: err,
 			}
 		}
-		attributes = fhContext.WireAttributes()
-		header = new(models.HeaderFromAttributes(attributes))
+		sent = newSentContext(fhContext)
 	}
-	if err := c.connectWithin(ctx, start, header, attributes); err != nil {
+	if err := c.connectWithin(ctx, start, sent); err != nil {
 		return err
 	}
 
 	if err := c.waitForData(ctx, start); err != nil {
 		return err
 	}
-	if header != nil {
-		return c.waitForContext(ctx, start, *header)
+	if sent != nil {
+		return c.waitForContext(ctx, start, sent.header)
 	}
 	return nil
 }
@@ -95,7 +98,7 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 // connecting makes the first request, and a server can accept it and never answer (the protocol's
 // providers.initialisation.covers_start). When Init gives up, connecting carries on, and PROVIDER_READY announces the
 // features if they arrive.
-func (c *Config) connectWithin(ctx context.Context, start time.Time, header *string, attributes map[string][]string) error {
+func (c *Config) connectWithin(ctx context.Context, start time.Time, sent *sentContext) error {
 	var deadline <-chan time.Time
 	if c.WaitForData != nil {
 		timer := time.NewTimer(*c.WaitForData - time.Since(start))
@@ -106,7 +109,7 @@ func (c *Config) connectWithin(ctx context.Context, start time.Time, header *str
 	result := make(chan error)
 	abandoned := make(chan struct{})
 	go func() {
-		err := c.connect(header, attributes)
+		err := c.connect(sent)
 		select {
 		case result <- err:
 		case <-abandoned:
@@ -133,7 +136,11 @@ func (c *Config) connectWithin(ctx context.Context, start time.Time, header *str
 
 // notReadyInTime is the (GENERAL) error of an Init whose WaitForData ran out:
 func (c *Config) notReadyInTime() error {
-	cause := fmt.Errorf("%s did not become ready within %s", c.source(), *c.WaitForData)
+	return generalError(fmt.Errorf("%s did not become ready within %s", c.source(), *c.WaitForData))
+}
+
+// generalError is an Init error that the provider may recover from by itself:
+func generalError(cause error) error {
 	return &providerInitError{
 		init:  &openfeature.ProviderInitError{ErrorCode: openfeature.GeneralCode, Message: cause.Error()},
 		cause: cause,
@@ -143,7 +150,8 @@ func (c *Config) notReadyInTime() error {
 // waitForContext waits, after the first features, for the features of the context Init was given, for a source
 // that is sent the context: an Init with a new context changes it (the protocol's providers.initialisation: a
 // context change still in progress at the deadline is a GENERAL error, not success with another context's
-// features). It gives up when ctx is done, WaitForData (from start) runs out, or the source stops for good.
+// features). It gives up when ctx is done, WaitForData (from start) runs out, the source stops for good, or the only
+// request for them has failed (a polling interval of 0). If the features arrive after that, PROVIDER_READY announces them.
 // If another context has been asked for since, this one's features won't arrive, so it waits for that one's.
 func (c *Config) waitForContext(ctx context.Context, start time.Time, header string) error {
 	var deadline <-chan time.Time
@@ -156,11 +164,7 @@ func (c *Config) waitForContext(ctx context.Context, start time.Time, header str
 	defer ticker.Stop()
 
 	general := func(why string) error {
-		cause := fmt.Errorf("the features for the evaluation context Init was given %s", why)
-		return &providerInitError{
-			init:  &openfeature.ProviderInitError{ErrorCode: openfeature.GeneralCode, Message: cause.Error()},
-			cause: cause,
-		}
+		return generalError(fmt.Errorf("the features for the evaluation context Init was given %s", why))
 	}
 	for {
 		repository := c.repo()
@@ -171,22 +175,38 @@ func (c *Config) waitForContext(ctx context.Context, start time.Time, header str
 		if repository.featuresFor(header) || repository.featuresFor(c.context.activeHeader()) {
 			return nil
 		}
-		select {
-		case <-signal:
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-deadline:
-			return general(fmt.Sprintf("did not arrive within %s", *c.WaitForData))
-		case <-ticker.C:
+		client := c.currentEdgeClient()
+		if client == nil || client.Stopped() {
 			if c.closed.Load() {
 				return initError(errors.NewErrConfigClosed())
 			}
-			if client := c.currentEdgeClient(); client == nil || client.Stopped() {
-				return general("can't be fetched: the source has stopped")
-			}
-			c.pollIfPassive()
+			return general("can't be fetched: the source has stopped")
+		}
+		if err := c.onlyRequestFailed(client); err != nil {
+			return c.gaveUpOnContext(repository, general("did not arrive: "+err.Error()))
+		}
+		c.pollIfPassive()
+		select {
+		case <-signal:
+		case <-ctx.Done():
+			return c.gaveUpOnContext(repository, ctx.Err())
+		case <-deadline:
+			return c.gaveUpOnContext(repository, general(fmt.Sprintf("did not arrive within %s", *c.WaitForData)))
+		case <-ticker.C:
 		}
 	}
+}
+
+// gaveUpOnContext is called when Init stops waiting for its context's features. If they have arrived after all it returns
+// nil; otherwise it returns err, and their arrival will be announced with a PROVIDER_READY event:
+func (c *Config) gaveUpOnContext(repository *ClientFeatureHubRepository, err error) error {
+	c.readyMu.Lock()
+	defer c.readyMu.Unlock()
+	if repository.featuresFor(c.context.activeHeader()) {
+		return nil
+	}
+	c.announceContext = true
+	return err
 }
 
 // initError makes an Init error that can never be recovered from (the connection was stopped for good, or the
@@ -198,6 +218,12 @@ func initError(err error) error {
 	if goerrors.As(err, &stopped) || goerrors.As(err, &badConfig) || goerrors.As(err, &closed) {
 		return &providerInitError{
 			init:  &openfeature.ProviderInitError{ErrorCode: openfeature.ProviderFatalCode, Message: err.Error()},
+			cause: err,
+		}
+	}
+	if goerrors.Is(err, errors.ErrAnotherUser) {
+		return &providerInitError{
+			init:  &openfeature.ProviderInitError{ErrorCode: openfeature.InvalidContextCode, Message: err.Error()},
 			cause: err,
 		}
 	}
@@ -221,7 +247,7 @@ func (e *providerInitError) Unwrap() []error {
 }
 
 // waitForData waits for the repository to have its first features, the edge client to stop, the config to be
-// shut down, ctx to be done, or WaitForData (from start) to run out:
+// shut down, ctx to be done, WaitForData (from start) to run out, or the only request to fail (a polling interval of 0):
 func (c *Config) waitForData(ctx context.Context, start time.Time) error {
 	ready := c.readyChan()
 
@@ -234,7 +260,24 @@ func (c *Config) waitForData(ctx context.Context, start time.Time) error {
 	ticker := time.NewTicker(stopCheckInterval)
 	defer ticker.Stop()
 
+	select {
+	case <-ready:
+		return nil
+	default:
+	}
 	for {
+		if c.closed.Load() {
+			return initError(errors.NewErrConfigClosed())
+		}
+		if err := c.edgeStopped(); err != nil {
+			return initError(err)
+		}
+		if client := c.currentEdgeClient(); client != nil {
+			if err := c.onlyRequestFailed(client); err != nil {
+				return c.gaveUp(generalError(err))
+			}
+		}
+		c.pollIfPassive() // OpenFeature answers reads itself during Init, so they can't ask again after a failure
 		select {
 		case <-ready:
 			return nil
@@ -243,23 +286,17 @@ func (c *Config) waitForData(ctx context.Context, start time.Time) error {
 		case <-deadline:
 			return c.gaveUp(c.notReadyInTime())
 		case <-ticker.C:
-			if c.closed.Load() {
-				return initError(errors.NewErrConfigClosed())
-			}
-			if err := c.edgeStopped(); err != nil {
-				return initError(err)
-			}
-			c.pollIfPassive() // OpenFeature answers reads itself during Init, so they can't ask again after a failure
 		}
 	}
 }
 
-// source names where the features come from, for messages: the snapshot URL, or the FeatureHub server:
+// source names where the features come from, for messages: the snapshot URL, or the FeatureHub server (without its query,
+// user and password, which can hold secrets):
 func (c *Config) source() string {
 	if c.Snapshot != nil {
-		return c.Snapshot.URL
+		return safe.URL(c.Snapshot.URL)
 	}
-	return c.ServerAddress
+	return safe.URL(c.ServerAddress)
 }
 
 // gaveUp is called when Init stops waiting for the first features. If they have arrived after all it returns nil;
@@ -302,11 +339,30 @@ func (c *Config) featuresReady() {
 	c.readyMu.Unlock()
 
 	if announce {
-		c.emit(openfeature.Event{
-			EventType:            openfeature.ProviderReady,
-			ProviderEventDetails: openfeature.ProviderEventDetails{Message: "FeatureHub features have arrived"},
-		})
+		c.emitReady()
 	}
+}
+
+func (c *Config) emitReady() {
+	c.emitAfterInit(openfeature.Event{
+		EventType:            openfeature.ProviderReady,
+		ProviderEventDetails: openfeature.ProviderEventDetails{Message: "FeatureHub features have arrived"},
+	})
+}
+
+// contextFeatures is called (by the repository) when a full set of features has arrived. It wakes whatever waits for a
+// context's features, and emits PROVIDER_READY if an Init has given up waiting for them:
+func (c *Config) contextFeatures() {
+	c.readyMu.Lock()
+	announce := false
+	if repository := c.repo(); c.announceContext && repository != nil && repository.featuresFor(c.context.activeHeader()) {
+		announce, c.announceContext = true, false
+	}
+	c.readyMu.Unlock()
+	if announce {
+		c.emitReady()
+	}
+	c.context.arrived()
 }
 
 // featuresChanged is called (by the repository) when features change after it is ready, and emits
@@ -322,8 +378,29 @@ func (c *Config) featuresChanged(keys []string) {
 }
 
 // emit sends an event to OpenFeature, unless the config has been shut down. It never blocks: if OpenFeature is
-// not reading events (e.g. the provider is not registered) and the buffer is full, the event is dropped.
+// not reading events (e.g. the provider is not registered) and the buffer is full, the event is dropped. It follows any
+// event held until after Init (see emitAfterInit).
 func (c *Config) emit(event openfeature.Event) {
+	c.eventsMu.Lock()
+	defer c.eventsMu.Unlock()
+	if len(c.heldEvents) > 0 {
+		c.hold(event)
+		return
+	}
+	c.send(event)
+}
+
+// hold keeps an event until after Init, up to as many as can be waiting to be read. (A longer queue would grow for as
+// long as an Init with no limit waits.) eventsMu must be held:
+func (c *Config) hold(event openfeature.Event) {
+	if len(c.heldEvents) >= eventBufferSize {
+		return
+	}
+	c.heldEvents = append(c.heldEvents, event)
+}
+
+// send is emit, now. eventsMu must be held:
+func (c *Config) send(event openfeature.Event) {
 	if c.closed.Load() {
 		return
 	}
@@ -347,42 +424,52 @@ func (c *Config) edgeStopped() error {
 	return nil
 }
 
-// staleAfterInitDelay is how long after Init returns a PROVIDER_STALE that happened during it is emitted:
-// OpenFeature records Init's result (READY) on its own goroutine once Init returns, which would otherwise replace
-// the STALE it had already read from the event channel.
-const staleAfterInitDelay = 100 * time.Millisecond
+// afterInitDelay is how long after Init returns an event that changes the provider's state is held: OpenFeature records
+// Init's result (READY, or ERROR) on its own goroutine once Init returns, which would otherwise replace the state of an
+// event it had already read from the event channel.
+const afterInitDelay = 100 * time.Millisecond
 
-// emitStale emits a PROVIDER_STALE, or holds it until Init returns if one is running (see staleAfterInitDelay):
-func (c *Config) emitStale(event openfeature.Event) {
-	c.staleMu.Lock()
-	if c.initsRunning.Load() > 0 {
-		c.pendingStale = &event
-		c.staleMu.Unlock()
+// emitAfterInit emits a PROVIDER_READY or PROVIDER_STALE, or, while an Init is running and until its result has been
+// recorded, holds it (see afterInitDelay):
+func (c *Config) emitAfterInit(event openfeature.Event) {
+	c.eventsMu.Lock()
+	defer c.eventsMu.Unlock()
+	if c.initsRunning > 0 || c.settling > 0 || len(c.heldEvents) > 0 {
+		c.hold(event)
 		return
 	}
-	c.staleMu.Unlock()
-	c.emit(event)
+	c.send(event)
 }
 
-// initStarted records an Init starting, and returns the function to call when it returns, which emits a
-// PROVIDER_STALE held during it:
+// initStarted records an Init starting, and returns the function to call when it returns. The events held are then
+// emitted, once OpenFeature has recorded its result. A provider that has gone stale says so again (it may be registered
+// for another domain), as OpenFeature has just made it READY:
 func (c *Config) initStarted() func() {
-	c.staleMu.Lock()
-	c.initsRunning.Add(1)
-	c.staleMu.Unlock()
+	c.eventsMu.Lock()
+	defer c.eventsMu.Unlock()
+	c.initsRunning++
+	staleAlready := c.stale != nil
 	return func() {
-		c.staleMu.Lock()
-		var pending *openfeature.Event
-		if c.initsRunning.Add(-1) == 0 {
-			pending, c.pendingStale = c.pendingStale, nil
+		c.eventsMu.Lock()
+		defer c.eventsMu.Unlock()
+		c.initsRunning--
+		c.settling++
+		if staleAlready && c.stale != nil {
+			c.hold(*c.stale)
 		}
-		c.staleMu.Unlock()
-		if pending != nil {
-			go func() {
-				time.Sleep(staleAfterInitDelay)
-				c.emit(*pending)
-			}()
-		}
+		time.AfterFunc(afterInitDelay, func() {
+			c.eventsMu.Lock()
+			defer c.eventsMu.Unlock()
+			c.settling--
+			if c.initsRunning > 0 || c.settling > 0 {
+				return // the last of them emits the events
+			}
+			held := c.heldEvents
+			c.heldEvents = nil
+			for _, event := range held {
+				c.send(event)
+			}
+		})
 	}
 }
 
@@ -416,7 +503,7 @@ func (c *Config) BooleanEvaluation(ctx context.Context, flag string, defaultValu
 			return openfeature.BoolResolutionDetail{Value: v == "true", ProviderResolutionDetail: r.detail}
 		}
 	}
-	return openfeature.BoolResolutionDetail{Value: defaultValue, ProviderResolutionDetail: r.mismatch(flag, fmt.Sprintf("has the value %v", r.value), "boolean")}
+	return openfeature.BoolResolutionDetail{Value: defaultValue, ProviderResolutionDetail: r.mismatch(flag, "has a value that is not a boolean", "boolean")}
 }
 
 // StringEvaluation implements openfeature.FeatureProvider for STRING features.
@@ -441,7 +528,7 @@ func (c *Config) FloatEvaluation(ctx context.Context, flag string, defaultValue 
 	if v, ok := toFloat(r.value); ok {
 		return openfeature.FloatResolutionDetail{Value: v, ProviderResolutionDetail: r.detail}
 	}
-	return openfeature.FloatResolutionDetail{Value: defaultValue, ProviderResolutionDetail: r.mismatch(flag, fmt.Sprintf("has the value %v", r.value), "float")}
+	return openfeature.FloatResolutionDetail{Value: defaultValue, ProviderResolutionDetail: r.mismatch(flag, "has a value that is not a number", "float")}
 }
 
 // IntEvaluation implements openfeature.FeatureProvider for NUMBER features whose value is a whole number. A
@@ -454,7 +541,7 @@ func (c *Config) IntEvaluation(ctx context.Context, flag string, defaultValue in
 	if v, ok := toFloat(r.value); ok && v == math.Trunc(v) && v >= math.MinInt64 && v < math.MaxInt64 {
 		return openfeature.IntResolutionDetail{Value: int64(v), ProviderResolutionDetail: r.detail}
 	}
-	return openfeature.IntResolutionDetail{Value: defaultValue, ProviderResolutionDetail: r.mismatch(flag, fmt.Sprintf("has the value %v, which is not an integer,", r.value), "integer")}
+	return openfeature.IntResolutionDetail{Value: defaultValue, ProviderResolutionDetail: r.mismatch(flag, "has a value that is not an integer", "integer")}
 }
 
 // ObjectEvaluation implements openfeature.FeatureProvider for JSON features, whose value must be a JSON object: it
@@ -471,7 +558,7 @@ func (c *Config) ObjectEvaluation(ctx context.Context, flag string, defaultValue
 			return openfeature.InterfaceResolutionDetail{
 				Value: defaultValue,
 				ProviderResolutionDetail: openfeature.ProviderResolutionDetail{
-					ResolutionError: openfeature.NewParseErrorResolutionError(fmt.Sprintf("Flag '%s' contains invalid JSON.", flag), err),
+					ResolutionError: openfeature.NewParseErrorResolutionError(fmt.Sprintf("Flag '%s' contains invalid JSON.", flag)),
 					Reason:          openfeature.ErrorReason,
 					FlagMetadata:    r.detail.FlagMetadata,
 				},
@@ -495,7 +582,8 @@ func (r resolution) failed() bool {
 	return r.detail.Error() != nil
 }
 
-// mismatch is a TYPE_MISMATCH for a value that can't be the type asked for:
+// mismatch is a TYPE_MISMATCH for a value that can't be the type asked for. (Its message has no value in it, as that can be
+// a secret, or a URL with one.)
 func (r resolution) mismatch(flag string, why string, kind string) openfeature.ProviderResolutionDetail {
 	return openfeature.ProviderResolutionDetail{
 		ResolutionError: openfeature.NewTypeMismatchResolutionError(fmt.Sprintf("Flag '%s' %s and cannot be resolved as %s.", flag, why, kind)),
@@ -508,7 +596,8 @@ func (r resolution) mismatch(flag string, why string, kind string) openfeature.P
 // openfeature-resolution specification). Before evaluating: a provider that has not finished initialising is
 // PROVIDER_NOT_READY, one whose source rejected it before it had features (or that has been shut down) is
 // PROVIDER_FATAL, and an invalid context is INVALID_CONTEXT. A provider that sends the context (a server-evaluated
-// key, or a snapshot with SendContext) has one active context: an evaluation for another context changes it, and
+// key, or a snapshot with SendContext) is for one user: an evaluation with another user key (or none) is
+// INVALID_CONTEXT, and changes nothing. It has one active context: an evaluation with other attributes changes it, and
 // waits for its features, or is PROVIDER_NOT_READY if they don't arrive in time (see awaitContext). Then:
 //   - a key the repository doesn't have is FLAG_NOT_FOUND, even if an interceptor matches it: interceptors only
 //     change the values of features that exist
@@ -527,10 +616,16 @@ func (c *Config) resolve(ctx context.Context, flag string, flatCtx openfeature.F
 	repository := c.repo()
 	switch {
 	case repository == nil:
-		return failure(openfeature.NewProviderFatalResolutionError("the FeatureHub provider has been shut down"), nil)
+		return failure(openfeature.NewProviderFatalResolutionError(shutDownMessage), nil)
 	case c.failed.Load():
 		return failure(openfeature.NewProviderFatalResolutionError("FeatureHub rejected this API key, or the environment no longer exists."), nil)
 	case !repository.IsReady():
+		// even a resolution that fails says who the user is, once the provider has been given a context to start with
+		if !c.ClientEvaluated() && c.context.active.Load() != nil {
+			if fhContext, err := mapEvaluationContext("", flatCtx); err == nil && !c.isUser(fhContext.Userkey) {
+				return anotherUser()
+			}
+		}
 		c.pollIfPassive()
 		return failure(openfeature.NewProviderNotReadyResolutionError("FeatureHub provider has not completed initialization."), nil)
 	}
@@ -539,11 +634,14 @@ func (c *Config) resolve(ctx context.Context, flag string, flatCtx openfeature.F
 	// evaluation's own context
 	features := repository.featureMap
 	if !c.ClientEvaluated() {
-		header, attributes, err := contextHeader(flatCtx)
+		fhContext, err := mapEvaluationContext("", flatCtx)
 		if err != nil {
 			return failure(openfeature.NewInvalidContextResolutionError(err.Error()), nil)
 		}
-		set, failed := c.awaitContext(ctx, repository, header, attributes)
+		if !c.isUser(fhContext.Userkey) {
+			return anotherUser()
+		}
+		set, failed := c.awaitContext(ctx, repository, newSentContext(fhContext))
 		if failed != nil {
 			return *failed
 		}
@@ -572,7 +670,7 @@ func (c *Config) resolve(ctx context.Context, flag string, flatCtx openfeature.F
 	}
 	if feature.Type != featureType {
 		return failure(openfeature.NewTypeMismatchResolutionError(
-			fmt.Sprintf("Flag '%s' is of type %s and cannot be resolved as %s.", flag, feature.Type, featureType)), feature)
+			fmt.Sprintf("Flag '%s' is of type %s and cannot be resolved as %s.", flag, safe.FeatureType(string(feature.Type)), featureType)), feature)
 	}
 	if matched {
 		return resolved(value, "", false, feature)
@@ -594,6 +692,15 @@ func (c *Config) resolve(ctx context.Context, flag string, flatCtx openfeature.F
 		strategyID = *feature.StrategyID
 	}
 	return resolved(value, strategyID, false, feature)
+}
+
+// shutDownMessage is the error of everything asked of a provider that has been shut down:
+const shutDownMessage = "the FeatureHub provider has been shut down: create a new provider"
+
+// anotherUser is the failure of a resolution for another user than the provider's, for one that sends the context: no
+// request is made, and the provider goes on serving its own user (the protocol's single_context.one_user_enforced).
+func anotherUser() resolution {
+	return failure(openfeature.NewInvalidContextResolutionError(errors.ErrAnotherUser.Error()), nil)
 }
 
 func resolved(value any, strategyID string, split bool, feature *models.FeatureState) resolution {

@@ -2,10 +2,12 @@ package models
 
 import (
 	"math"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/strategies"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/strategies"
 	"github.com/twmb/murmur3"
 )
 
@@ -82,13 +84,12 @@ func (ss Strategies) MatchAt(clientContext *Context, featureId string, now time.
 	basePercentage := map[string]int32{}
 	_, hasDefaultPercentageKey := clientContext.UniqueKey()
 
-	// Go through the available strategies
+	// Go through the available strategies (what is logged never names a strategy, or the context's attributes: the
+	// protocol's request_url.in_logs)
 	// remember each strategy can have a different set of percentage attributes, but the total percentage accumulated
 	// must be kept as we walk through.
 	for i := range ss {
 		strategy := &ss[i]
-		logger.Tracef("Checking strategy (%s)", strategy.ID)
-
 		hasNoAttributes := strategy.Attributes == nil || len(strategy.Attributes) == 0
 
 		if strategy.Percentage != 0 {
@@ -98,7 +99,6 @@ func (ss Strategies) MatchAt(clientContext *Context, featureId string, now time.
 				newPercentageKey := ss.percentageKey(clientContext, strategy.PercentageAttributes) + featureId
 
 				if _, ok := basePercentage[newPercentageKey]; !ok {
-					logger.Tracef("strategy: not seen percentage key `%s`, storing new record", newPercentageKey)
 					basePercentage[newPercentageKey] = 0
 				}
 
@@ -116,20 +116,17 @@ func (ss Strategies) MatchAt(clientContext *Context, featureId string, now time.
 					useBasePercentage = basePercentageVal
 				}
 
-				logger.Tracef("strategy: percentage %v needs to be below %v", *percentage, useBasePercentage+strategy.Percentage)
 				if *percentage <= (useBasePercentage + strategy.Percentage) {
 					// if we have no attributes, simply being a percentage matched so we return the strategy value
 					if hasNoAttributes {
-						logger.Trace("matched because no attributes")
+						logger.Trace("Matched a strategy by its percentage")
 						return strategy
 					}
 
 					// there are attributes, so they have to match as well
 					if strategy.proceedWithAttributes(clientContext, now) {
-						logger.Tracef("Matched strategy with percentage (%s:%s) (%v) with matching attributes", strategy.ID, strategy.Name, *percentage)
+						logger.Trace("Matched a strategy by its percentage and attributes")
 						return strategy
-					} else {
-						logger.Tracef("Matched percentage but did not match any attributes")
 					}
 				}
 
@@ -146,7 +143,7 @@ func (ss Strategies) MatchAt(clientContext *Context, featureId string, now time.
 		// so only attribute-only strategies can match here
 		if strategy.Percentage == 0 && !hasNoAttributes {
 			if strategy.proceedWithAttributes(clientContext, now) {
-				logger.Tracef("Matched strategy (%s:%s)", strategy.ID, strategy.Name)
+				logger.Trace("Matched a strategy by its attributes")
 				return strategy
 			}
 		}
@@ -173,7 +170,7 @@ func (s Strategy) proceedWithAttributes(clientContext *Context, now time.Time) b
 			supplied, ok, isList = strategies.NowFor(sa.Type, now), true, false
 		}
 		if !ok {
-			logger.Tracef("Didn't match attribute strategy (%s:%s): the context has no %s", sa.ID, sa.FieldName, sa.FieldName)
+			logger.Trace("A strategy didn't match: the context lacks one of its attributes")
 			return false
 		}
 		if !isList {
@@ -181,7 +178,7 @@ func (s Strategy) proceedWithAttributes(clientContext *Context, now time.Time) b
 		}
 
 		if !sa.matchesElements(list) {
-			logger.Tracef("Didn't match attribute strategy (%s:%s %s %v) for %v", sa.ID, sa.FieldName, sa.Conditional, sa.Values, supplied)
+			logger.Trace("A strategy didn't match: one of its attributes has another value")
 			return false
 		}
 	}
@@ -232,4 +229,29 @@ func (sa *StrategyAttribute) matches(value interface{}) bool {
 		matched, _ = strategies.String(sa.Conditional, sa.Values, value)
 	}
 	return matched
+}
+
+// Equal reports whether two features' strategies are the same: the same content in the same order (absent, null and
+// empty lists are all none), whether or not they are the same objects.
+func (ss Strategies) Equal(other Strategies) bool {
+	return slices.EqualFunc(ss, other, func(a, b Strategy) bool {
+		return a.ID == b.ID && a.Name == b.Name && a.Percentage == b.Percentage && reflect.DeepEqual(a.Value, b.Value) &&
+			slices.Equal(orNone(a.PercentageAttributes), orNone(b.PercentageAttributes)) &&
+			slices.EqualFunc(a.Attributes, b.Attributes, (*StrategyAttribute).equal)
+	})
+}
+
+func (sa *StrategyAttribute) equal(other *StrategyAttribute) bool {
+	if sa == nil || other == nil {
+		return sa == other
+	}
+	return sa.ID == other.ID && sa.Conditional == other.Conditional && sa.FieldName == other.FieldName && sa.Type == other.Type &&
+		slices.EqualFunc(sa.Values, other.Values, func(a, b any) bool { return reflect.DeepEqual(a, b) })
+}
+
+func orNone(list *[]string) []string {
+	if list == nil {
+		return nil
+	}
+	return *list
 }

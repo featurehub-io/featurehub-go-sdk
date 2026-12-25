@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/core"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
 	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -200,14 +200,14 @@ func TestAFailedContextChangeIsRecoveredFromInPassiveMode(t *testing.T) {
 	require.NoError(t, config.Init(openfeature.NewEvaluationContext("ling", nil)))
 
 	server.up.Store(false)
-	orm := openfeature.FlattenedContext{openfeature.TargetingKey: "orm"}
-	require.Error(t, config.BooleanEvaluation(t.Context(), "tofu", false, orm).Error())
+	paid := openfeature.FlattenedContext{openfeature.TargetingKey: "ling", "plan": "paid"}
+	require.Error(t, config.BooleanEvaluation(t.Context(), "tofu", false, paid).Error())
 	before := server.requests.Load()
-	require.Error(t, config.BooleanEvaluation(t.Context(), "tofu", false, orm).Error())
+	require.Error(t, config.BooleanEvaluation(t.Context(), "tofu", false, paid).Error())
 	assert.Equal(t, before, server.requests.Load(), "not before the interval has passed")
 
 	server.up.Store(true)
 	assert.Eventually(t, func() bool {
-		return config.BooleanEvaluation(t.Context(), "tofu", false, orm).Value
+		return config.BooleanEvaluation(t.Context(), "tofu", false, paid).Value
 	}, 2*outageInterval, 50*time.Millisecond)
 }

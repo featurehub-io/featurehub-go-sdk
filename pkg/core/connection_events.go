@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 )
 
 // connectionEvents are the repository's connection_failed and environment_stale flags and their listeners (the
@@ -27,6 +27,13 @@ func (e *connectionEvents) has(event models.ConnectionEvent) bool {
 		}
 	}
 	return false
+}
+
+// reset forgets what has happened, when a new connection starts. The listeners stay, and are told of its own end:
+func (e *connectionEvents) reset() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.happened = nil
 }
 
 // mark records event and tells the listeners, unless it had already happened. It reports whether this was the

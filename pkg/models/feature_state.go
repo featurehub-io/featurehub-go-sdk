@@ -2,9 +2,9 @@ package models
 
 import (
 	"encoding/json"
-	"fmt"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/safe"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
 )
 
 // FeatureState is one feature, as FeatureHub delivers it (and as snapshots carry it). id, key, l, version and type
@@ -36,7 +36,7 @@ func (fs *FeatureState) UnmarshalJSON(data []byte) error {
 	if decoded.Version != "" {
 		version, err := decoded.Version.Float64()
 		if err != nil {
-			return fmt.Errorf("feature %s has an invalid version %s: %w", fs.Key, decoded.Version, err)
+			return safe.New("a feature has a version that is out of range")
 		}
 		fs.Version = int64(version)
 	}
@@ -48,7 +48,7 @@ func (fs *FeatureState) AsBoolean() (bool, error) {
 
 	// Make sure the feature is the correct type:
 	if fs.Type != TypeBoolean {
-		return false, errors.NewErrInvalidType(string(fs.Type))
+		return false, errors.NewErrInvalidType(safe.FeatureType(string(fs.Type)))
 	}
 
 	// Assert the value:
@@ -66,7 +66,7 @@ func (fs *FeatureState) AsNumber() (float64, error) {
 
 	// Make sure the feature is the correct type:
 	if fs.Type != TypeNumber {
-		return 0, errors.NewErrInvalidType(string(fs.Type))
+		return 0, errors.NewErrInvalidType(safe.FeatureType(string(fs.Type)))
 	}
 
 	// Assert the value:
@@ -84,7 +84,7 @@ func (fs *FeatureState) AsRawJSON() (string, error) {
 
 	// Make sure the feature is the correct type:
 	if fs.Type != TypeJSON {
-		return "{}", errors.NewErrInvalidType(string(fs.Type))
+		return "{}", errors.NewErrInvalidType(safe.FeatureType(string(fs.Type)))
 	}
 
 	// Assert the value:
@@ -102,7 +102,7 @@ func (fs *FeatureState) AsString() (string, error) {
 
 	// Make sure the feature is the correct type:
 	if fs.Type != TypeString {
-		return "", errors.NewErrInvalidType(string(fs.Type))
+		return "", errors.NewErrInvalidType(safe.FeatureType(string(fs.Type)))
 	}
 
 	// Assert the value:

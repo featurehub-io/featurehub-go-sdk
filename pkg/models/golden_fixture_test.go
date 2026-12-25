@@ -12,9 +12,18 @@ import (
 	"github.com/twmb/murmur3"
 )
 
-// goldenFixture is the rollout strategies' conformance suite (featurehub-sdk-docs specs/fixtures/
-// typescript_golden.json), when that repository is checked out next to this one; the test is skipped otherwise.
-const goldenFixture = "../../../featurehub-sdk-docs/specs/fixtures/typescript_golden.json"
+// goldenFixture is the rollout strategies' conformance suite: an unchanged copy of the docs repository's
+// specs/fixtures/typescript_golden.json, so these tests run everywhere. Never edit it: replace it when that one changes.
+const goldenFixture = "testdata/typescript_golden.json"
+
+func readGoldenFixture(t *testing.T) []byte {
+	t.Helper()
+	data, err := os.ReadFile(goldenFixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
 
 type goldenMatcher struct {
 	Type        string        `json:"type"`
@@ -25,10 +34,7 @@ type goldenMatcher struct {
 }
 
 func TestGoldenFixtureMatchers(t *testing.T) {
-	data, err := os.ReadFile(goldenFixture)
-	if err != nil {
-		t.Skipf("no golden fixture at %s", goldenFixture)
-	}
+	data := readGoldenFixture(t)
 	var fixture struct {
 		Matchers []goldenMatcher `json:"matchers"`
 	}
@@ -99,10 +105,7 @@ func goldenContext(attributes map[string]interface{}) *Context {
 }
 
 func TestGoldenFixtureStrategies(t *testing.T) {
-	data, err := os.ReadFile(goldenFixture)
-	if err != nil {
-		t.Skipf("no golden fixture at %s", goldenFixture)
-	}
+	data := readGoldenFixture(t)
 	var fixture struct {
 		Apply []goldenApply `json:"apply"`
 	}
@@ -134,10 +137,7 @@ func TestGoldenFixtureStrategies(t *testing.T) {
 }
 
 func TestGoldenFixturePercentages(t *testing.T) {
-	data, err := os.ReadFile(goldenFixture)
-	if err != nil {
-		t.Skipf("no golden fixture at %s", goldenFixture)
-	}
+	data := readGoldenFixture(t)
 	var fixture struct {
 		Murmur []struct {
 			Key  string `json:"key"`

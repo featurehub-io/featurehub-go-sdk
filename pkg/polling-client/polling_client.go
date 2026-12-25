@@ -7,10 +7,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/core"
-	fherrors "github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/interfaces"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/safe"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
+	fherrors "github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/interfaces"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/sirupsen/logrus"
 )
 
@@ -87,13 +88,16 @@ func NewPollingClient(config *core.Config, repository interfaces.InternalReposit
 	if headers, ok := c.polling.(interface{ ExtraHeaders(map[string]string) }); ok {
 		headers.ExtraHeaders(config.Headers())
 	}
+	if base, ok := c.polling.(*PollingBase); ok {
+		base.beforeStop = config.AwaitContextChange
+	}
 
 	return c, nil
 }
 
 // Connect implements interfaces.EdgeClient. It performs an initial synchronous poll
 // and, if in active mode, schedules subsequent polls on a timer.
-// If config.WaitForData is set, Connect blocks until the repository is ready.
+// It doesn't wait for the features if that fails: Init does, no longer than it should.
 func (c *FeatureHubPollingClient) Connect() {
 	c.mu.Lock()
 	if !c.startable {
@@ -109,13 +113,6 @@ func (c *FeatureHubPollingClient) Connect() {
 	c.mu.Unlock()
 
 	c.pollAfter(seen, nil, nil)
-
-	if c.config.WaitForData != nil {
-		deadline := time.Now().Add(*c.config.WaitForData)
-		for !c.repository.IsReady() && !c.Stopped() && time.Now().Before(deadline) {
-			time.Sleep(50 * time.Millisecond)
-		}
-	}
 }
 
 // Poll triggers an immediate poll, respecting active/passive semantics (and an interval of 0, which polls once):
@@ -159,7 +156,7 @@ func (c *FeatureHubPollingClient) Poll() error {
 }
 
 // ContextChange updates the x-featurehub context header and triggers an immediate poll.
-// Used for server-side feature evaluation when the user context changes. Asked for the current context again, it does
+// Used for server-side feature evaluation when the user's own attributes change. Asked for the current context again, it does
 // nothing if its features have arrived; the poll joins its request if that is in flight, and is a new request if it
 // failed (the protocol's polling_transport.context_changed.same_context).
 func (c *FeatureHubPollingClient) ContextChange(header string) {
@@ -176,12 +173,23 @@ func (c *FeatureHubPollingClient) ContextChange(header string) {
 	// counted after the header is set, so only a poll for this context can finish after it, and before contextLoaded is
 	// read, so a poll that finishes in between is seen by one or the other
 	seen := c.finishedPolls()
+	if retrying, ok := c.polling.(interface{ Retry() int }); ok {
+		seen = retrying.Retry()
+	}
 	c.mu.Lock()
 	wanted := c.startable && !c.contextLoaded
 	c.mu.Unlock()
 	if wanted {
 		go c.pollAfter(seen, nil, nil)
 	}
+}
+
+// RequestFailed implements interfaces.RequestReporter. (A replaced PollingServiceProvider's service may not say.)
+func (c *FeatureHubPollingClient) RequestFailed() error {
+	if polling, ok := c.polling.(interface{ Failure() error }); ok {
+		return polling.Failure()
+	}
+	return nil
 }
 
 // Stopped reports whether the client has stopped for good: it was closed, the server told it to stop (236),
@@ -299,8 +307,19 @@ func (c *FeatureHubPollingClient) pollAfter(seen int, resolve func(), reject fun
 			return
 		}
 
+		if c.Stopped() { // closed while waiting for the answer
+			if reject != nil {
+				reject(err)
+			}
+			return
+		}
+
 		// Transient error (503, network issue, etc.) — schedule a retry.
-		c.logger.WithError(err).Warn("Poll failed, will retry")
+		message := "Poll failed, will retry"
+		if c.once {
+			message = "Poll failed (with a polling interval of 0 it is not retried)"
+		}
+		c.logger.WithError(safe.Error(err)).Warn(message)
 		// we pass the resolve, reject on to the next scheduled poll so we get a callback when
 		// it is successful or fails out completey.
 		if !pollingBusy {

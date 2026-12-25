@@ -1,14 +1,14 @@
 package client
 
 import (
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/core"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/interfaces"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
-	polling "github.com/featurehub-io/featurehub-go-sdk/pkg/polling-client"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/snapshot"
-	streaming "github.com/featurehub-io/featurehub-go-sdk/pkg/streaming-client"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/updater"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/interfaces"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
+	polling "github.com/featurehub-io/featurehub-go-sdk/v2/pkg/polling-client"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/snapshot"
+	streaming "github.com/featurehub-io/featurehub-go-sdk/v2/pkg/streaming-client"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/updater"
 )
 
 // Environment variables New reads when it is not given a server address or SDK key:

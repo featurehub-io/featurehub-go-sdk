@@ -5,45 +5,44 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/core"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
 	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// userServer evaluates one feature, "dessert", for the user it is sent, as FeatureHub does for a server-evaluated key
-// (or a snapshot server for a context): the value names the user. answer (if set) may delay a user's features, or fail.
-type userServer struct {
+// planServer evaluates one feature, "dessert", for the plan it is sent, as FeatureHub does for a server-evaluated key
+// (or a snapshot server for a context): the value names the plan. answer (if set) may delay a plan's features, or fail.
+type planServer struct {
 	*httptest.Server
-	answer func(user string) int
+	answer func(plan string) int
 
 	mu       sync.Mutex
 	requests map[string]int
 }
 
-func newUserServer(t *testing.T, answer func(user string) int) *userServer {
-	s := &userServer{answer: answer, requests: map[string]int{}}
+func newPlanServer(t *testing.T, answer func(plan string) int) *planServer {
+	s := &planServer{answer: answer, requests: map[string]int{}}
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		user := r.URL.Query().Get("userkey")
+		plan := r.URL.Query().Get("plan")
 		if r.URL.Path == "/features" {
-			user, _ = url.PathUnescape(strings.TrimPrefix(r.Header.Get("x-featurehub"), "userkey="))
+			plan, _, _ = strings.Cut(strings.TrimPrefix(r.Header.Get("x-featurehub"), "plan="), ",")
 		}
 		s.mu.Lock()
-		s.requests[user]++
+		s.requests[plan]++
 		s.mu.Unlock()
 		if s.answer != nil {
-			if status := s.answer(user); status != http.StatusOK {
+			if status := s.answer(plan); status != http.StatusOK {
 				w.WriteHeader(status)
 				return
 			}
 		}
-		features := fmt.Sprintf(`[{"id":"1","key":"dessert","version":1,"type":"STRING","value":"%s"}]`, dessertOf(user))
+		features := fmt.Sprintf(`[{"id":"1","key":"dessert","version":1,"type":"STRING","value":"%s"}]`, dessertOf(plan))
 		if r.URL.Path == "/features" {
 			features = fmt.Sprintf(`[{"id":"isaan","features":%s}]`, features)
 		}
@@ -53,24 +52,26 @@ func newUserServer(t *testing.T, answer func(user string) int) *userServer {
 	return s
 }
 
-func (s *userServer) counts() map[string]int {
+func (s *planServer) counts() map[string]int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	counts := map[string]int{}
-	for user, count := range s.requests {
-		counts[user] = count
+	for plan, count := range s.requests {
+		counts[plan] = count
 	}
 	return counts
 }
 
-func dessertOf(user string) string { return "kwong pastry for " + user }
+func dessertOf(plan string) string { return "kwong pastry for " + plan }
 
-func user(name string) openfeature.EvaluationContext {
-	return openfeature.NewEvaluationContext(name, nil)
+// onPlan is the context of the provider's one user, Ling, on a plan. (A provider that sends the context is for one user, but
+// their own attributes may change.)
+func onPlan(name string) openfeature.EvaluationContext {
+	return openfeature.NewEvaluationContext("ling", map[string]any{"plan": name})
 }
 
 func dessert(config *core.Config, t *testing.T, name string) openfeature.StringResolutionDetail {
-	return config.StringEvaluation(t.Context(), "dessert", "none", openfeature.FlattenedContext{openfeature.TargetingKey: name})
+	return config.StringEvaluation(t.Context(), "dessert", "none", openfeature.FlattenedContext{openfeature.TargetingKey: "ling", "plan": name})
 }
 
 // contextModes makes a provider of each kind that sends the context:
@@ -101,14 +102,14 @@ func forContextModes(t *testing.T, test func(t *testing.T, newConfig func(url st
 	}
 }
 
-// While an Init with another user's context waits for its features, and for good if they can't be fetched, a read for
-// that user is never given the last user's value (the protocol's single_context).
+// While an Init with another context waits for its features, and for good if they can't be fetched, a read for
+// that context is never given the last one's value (the protocol's single_context).
 func TestInitWithAnotherContextNeverServesTheLastOnesValues(t *testing.T) {
 	for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			forContextModes(t, func(t *testing.T, newConfig func(url string) *core.Config) {
-				server := newUserServer(t, func(user string) int {
-					if user != "orm" {
+				server := newPlanServer(t, func(plan string) int {
+					if plan != "paid" {
 						return http.StatusOK
 					}
 					time.Sleep(300 * time.Millisecond)
@@ -117,13 +118,13 @@ func TestInitWithAnotherContextNeverServesTheLastOnesValues(t *testing.T) {
 				config := newConfig(server.URL)
 				config.WithWaitForData(time.Second)
 				require.NoError(t, config.Init(openfeature.EvaluationContext{}))
-				require.Equal(t, dessertOf("ling"), dessert(config, t, "ling").Value)
+				require.Equal(t, dessertOf("free"), dessert(config, t, "free").Value)
 
-				result := inBackground(func() error { return config.Init(user("orm")) })
+				result := inBackground(func() error { return config.Init(onPlan("paid")) })
 				for range 20 {
-					value := dessert(config, t, "orm")
+					value := dessert(config, t, "paid")
 					if status == http.StatusOK {
-						assert.Equal(t, dessertOf("orm"), value.Value)
+						assert.Equal(t, dessertOf("paid"), value.Value)
 						continue
 					}
 					assert.Equal(t, "none", value.Value)
@@ -146,15 +147,15 @@ func TestContextsAskedForTogetherMakeOneRequestEach(t *testing.T) {
 	overlaps := map[string]func(t *testing.T, config *core.Config) []func(){
 		"two starts": func(t *testing.T, config *core.Config) []func() {
 			return []func(){
-				func() { assert.NoError(t, config.Init(user("ling"))) },
-				func() { assert.NoError(t, config.Init(user("orm"))) },
+				func() { assert.NoError(t, config.Init(onPlan("free"))) },
+				func() { assert.NoError(t, config.Init(onPlan("paid"))) },
 			}
 		},
 		"start and read": func(t *testing.T, config *core.Config) []func() {
-			require.NoError(t, config.Init(user("fiona")))
+			require.NoError(t, config.Init(onPlan("trial")))
 			return []func(){
-				func() { assert.NoError(t, config.Init(user("ling"))) },
-				func() { dessert(config, t, "orm") },
+				func() { assert.NoError(t, config.Init(onPlan("free"))) },
+				func() { dessert(config, t, "paid") },
 			}
 		},
 	}
@@ -162,7 +163,7 @@ func TestContextsAskedForTogetherMakeOneRequestEach(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			forContextModes(t, func(t *testing.T, newConfig func(url string) *core.Config) {
 				for try := range 200 {
-					server := newUserServer(t, nil)
+					server := newPlanServer(t, nil)
 					config := newConfig(server.URL)
 					config.WithWaitForData(2 * time.Second)
 					start := make(chan struct{})
@@ -178,7 +179,7 @@ func TestContextsAskedForTogetherMakeOneRequestEach(t *testing.T) {
 					for name, count := range server.counts() {
 						require.LessOrEqual(t, count, 1, "%s, try %d: %v", name, try, server.counts())
 					}
-					for _, name := range []string{"ling", "orm"} {
+					for _, name := range []string{"free", "paid"} {
 						value := dessert(config, t, name)
 						require.NoError(t, value.Error(), "%s, try %d", name, try)
 						require.Equal(t, dessertOf(name), value.Value)
@@ -194,16 +195,16 @@ func TestContextsAskedForTogetherMakeOneRequestEach(t *testing.T) {
 // Init with no limit isn't left waiting for a context that another Init has replaced:
 func TestAnInitWhoseContextIsReplacedFinishes(t *testing.T) {
 	forContextModes(t, func(t *testing.T, newConfig func(url string) *core.Config) {
-		server := newUserServer(t, func(user string) int {
-			if user == "ling" {
+		server := newPlanServer(t, func(plan string) int {
+			if plan == "free" {
 				time.Sleep(300 * time.Millisecond)
 			}
 			return http.StatusOK
 		})
 		config := newConfig(server.URL)
-		first := inBackground(func() error { return config.Init(user("ling")) })
-		require.Eventually(t, func() bool { return server.counts()["ling"] == 1 }, promptly, time.Millisecond)
-		second := inBackground(func() error { return config.Init(user("orm")) })
+		first := inBackground(func() error { return config.Init(onPlan("free")) })
+		require.Eventually(t, func() bool { return server.counts()["free"] == 1 }, promptly, time.Millisecond)
+		second := inBackground(func() error { return config.Init(onPlan("paid")) })
 		for _, result := range []<-chan error{first, second} {
 			select {
 			case err := <-result:
@@ -212,7 +213,7 @@ func TestAnInitWhoseContextIsReplacedFinishes(t *testing.T) {
 				t.Fatal("Init is still waiting")
 			}
 		}
-		assert.Equal(t, dessertOf("orm"), dessert(config, t, "orm").Value)
+		assert.Equal(t, dessertOf("paid"), dessert(config, t, "paid").Value)
 	})
 }
 
@@ -220,20 +221,20 @@ func TestAnInitWhoseContextIsReplacedFinishes(t *testing.T) {
 func TestContextChangesInQuickSuccessionShareARequest(t *testing.T) {
 	forContextModes(t, func(t *testing.T, newConfig func(url string) *core.Config) {
 		release := make(chan struct{})
-		server := newUserServer(t, func(user string) int {
-			if user == "ling" {
+		server := newPlanServer(t, func(plan string) int {
+			if plan == "free" {
 				<-release
 			}
 			return http.StatusOK
 		})
 		config := newConfig(server.URL)
 		config.WithWaitForData(5 * time.Second)
-		require.NoError(t, config.Init(user("fiona")))
+		require.NoError(t, config.Init(onPlan("trial")))
 		var inits sync.WaitGroup
-		inits.Go(func() { _ = config.Init(user("ling")) })
-		require.Eventually(t, func() bool { return server.counts()["ling"] == 1 }, promptly, time.Millisecond)
+		inits.Go(func() { _ = config.Init(onPlan("free")) })
+		require.Eventually(t, func() bool { return server.counts()["free"] == 1 }, promptly, time.Millisecond)
 		for i := range 10 {
-			inits.Go(func() { _ = config.Init(user(fmt.Sprintf("tofu-%d", i))) })
+			inits.Go(func() { _ = config.Init(onPlan(fmt.Sprintf("tofu-%d", i))) })
 		}
 		time.Sleep(50 * time.Millisecond)
 		close(release)
@@ -242,6 +243,6 @@ func TestContextChangesInQuickSuccessionShareARequest(t *testing.T) {
 		for _, count := range server.counts() {
 			total += count
 		}
-		assert.Equal(t, 3, total, "fiona's, ling's, and the last one's: %v", server.counts())
+		assert.Equal(t, 3, total, "trial's, free's, and the last one's: %v", server.counts())
 	})
 }

@@ -4,16 +4,15 @@ import (
 	"bytes"
 	"context"
 	goerrors "errors"
-	"fmt"
-	"github.com/featurehub-io/featurehub-go-sdk/internal/limits"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/limits"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/interfaces"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/interfaces"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -82,6 +81,8 @@ type mockEdgeClient struct {
 	stopped           bool
 	closed            atomic.Bool // Close runs while connect reads Stopped, as with the real clients
 	onConnect         func()      // called from Connect, e.g. to run the fatal error handler as a rejected poll would
+	onContextChange   func()      // called from ContextChange once connected, e.g. to deliver the new context's features
+	connected         atomic.Bool
 }
 
 func (m *mockEdgeClient) Connect() {
@@ -89,10 +90,14 @@ func (m *mockEdgeClient) Connect() {
 	if m.onConnect != nil {
 		m.onConnect()
 	}
+	m.connected.Store(true)
 }
 func (m *mockEdgeClient) Poll() error { m.pollCalls.Add(1); return nil }
 func (m *mockEdgeClient) ContextChange(h string) {
 	m.contextChangeArgs = append(m.contextChangeArgs, h)
+	if m.onContextChange != nil && m.connected.Load() {
+		m.onContextChange()
+	}
 }
 func (m *mockEdgeClient) Close()        { m.closed.Store(true) }
 func (m *mockEdgeClient) Stopped() bool { return m.stopped || m.closed.Load() }
@@ -221,6 +226,7 @@ var readyFeatures = []*models.FeatureState{{ID: "id-ling", Key: "ling", Type: mo
 func newReadyMockEdgeProvider(client *mockEdgeClient) EdgeProviderFunc {
 	return func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
 		client.onConnect = func() { repository.ProcessFeatures(readyFeatures) }
+		client.onContextChange = client.onConnect
 		return client, nil
 	}
 }
@@ -300,11 +306,11 @@ func TestInitCalledTwiceSendsEachContext(t *testing.T) {
 	mockClient := &mockEdgeClient{}
 	config := NewConfig("http://fh.example.com", "default/env/key", newReadyMockEdgeProvider(mockClient)).ActiveRest(0)
 
-	require.NoError(t, config.Init(openfeature.NewEvaluationContext("frank", nil)))
-	require.NoError(t, config.Init(openfeature.NewEvaluationContext("grace", nil)))
+	require.NoError(t, config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"plan": "free"})))
+	require.NoError(t, config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"plan": "paid"})))
 
 	assert.Equal(t, 1, mockClient.connectCalls)
-	assert.Equal(t, []string{"userkey=frank", "userkey=grace"}, mockClient.contextChangeArgs)
+	assert.Equal(t, []string{freeHeader, paidHeader}, mockClient.contextChangeArgs)
 }
 
 func TestPollingFeaturesURLSingleKey(t *testing.T) {
@@ -588,7 +594,7 @@ func TestConcurrentInitsAllSendTheirContext(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			errs <- config.Init(openfeature.NewEvaluationContext(fmt.Sprintf("user-%d", i), nil))
+			errs <- config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"visits": i}))
 		}(i)
 	}
 	wg.Wait()

@@ -15,3 +15,12 @@ type EdgeClient interface {
 	// StopReason - why the client stopped, or nil while it has not
 	StopReason() error
 }
+
+// RequestReporter is an EdgeClient that polls, and can say whether its last request failed. With a polling interval of
+// 0 nothing asks again, so whatever waits for the features then stops waiting (the protocol's
+// polling_transport.passive_polling.awaiting_with_zero_interval and providers.initialisation.only_request_failed).
+type RequestReporter interface {
+	// RequestFailed is why the last request for the current context failed, or nil if it did not, has not finished, or
+	// has been asked for again since. Its text has no URL, key or context.
+	RequestFailed() error
+}

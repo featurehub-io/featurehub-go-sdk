@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -396,14 +396,15 @@ func TestPollConcurrentCallsCoalesce(t *testing.T) {
 	assert.Equal(t, 1, serverCallCount, "server should be called exactly once")
 }
 
-func TestPollStopsOn236WithEmptyBody(t *testing.T) {
+// (see TestA236ThatCannotBeReadIsNotAStop for the client)
+func TestPollDoesNotStopOn236WithEmptyBody(t *testing.T) {
 	pb, srv, _ := newTestBase(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(236)
 	}, time.Minute)
 	defer srv.Close()
 
-	assert.NoError(t, pb.Poll(), "a 236 is not an error, even with nothing to decode")
-	assert.True(t, pb.Stopped())
+	assert.Error(t, pb.Poll(), "its features are asked for again")
+	assert.False(t, pb.Stopped())
 }
 
 func TestPollOn236WithNoEnvironmentsDoesNotReportNoEnvironments(t *testing.T) {

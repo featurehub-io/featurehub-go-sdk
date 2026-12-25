@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/safe"
 )
 
 // FeatureSnapshot is a snapshot of the features a provider holds, with its sha: what a snapshot server serves and
@@ -76,7 +78,7 @@ func ETag(sha string) string {
 func DecodeFeatureSnapshot(data []byte) (*FeatureSnapshot, error) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
-		return nil, fmt.Errorf("not a feature snapshot: no data")
+		return nil, safe.New("not a feature snapshot: no data")
 	}
 
 	var features []*FeatureState
@@ -86,7 +88,7 @@ func DecodeFeatureSnapshot(data []byte) (*FeatureSnapshot, error) {
 	case '[':
 		list = trimmed
 		if err := json.Unmarshal(trimmed, &features); err != nil {
-			return nil, fmt.Errorf("not a list of features: %w", err)
+			return nil, safe.New("not a list of features: " + safe.Error(err).Error())
 		}
 	case '{':
 		var object struct {
@@ -94,32 +96,32 @@ func DecodeFeatureSnapshot(data []byte) (*FeatureSnapshot, error) {
 			Features json.RawMessage `json:"features"`
 		}
 		if err := json.Unmarshal(trimmed, &object); err != nil {
-			return nil, fmt.Errorf("not a feature snapshot: %w", err)
+			return nil, safe.New("not a feature snapshot: " + safe.Error(err).Error())
 		}
 		if len(object.Features) == 0 || object.Features[0] != '[' {
-			return nil, fmt.Errorf("a feature snapshot needs a list of features")
+			return nil, safe.New("a feature snapshot needs a list of features")
 		}
 		list = object.Features
 		if err := json.Unmarshal(object.Features, &features); err != nil {
-			return nil, fmt.Errorf("not a list of features: %w", err)
+			return nil, safe.New("not a list of features: " + safe.Error(err).Error())
 		}
 		if s, ok := object.SHA.(string); ok {
 			sha = s
 		}
 	default:
-		return nil, fmt.Errorf("not a feature snapshot")
+		return nil, safe.New("not a feature snapshot")
 	}
 
 	var versions []struct {
 		Version json.RawMessage `json:"version"`
 	}
 	if err := json.Unmarshal(list, &versions); err != nil {
-		return nil, fmt.Errorf("not a list of features: %w", err)
+		return nil, safe.New("not a list of features: " + safe.Error(err).Error())
 	}
 	for i, f := range features {
 		version := bytes.TrimSpace(versions[i].Version)
 		if f == nil || f.ID == "" || f.Key == "" || !f.Type.valid() || len(version) == 0 || string(version) == "null" {
-			return nil, fmt.Errorf("feature %d of the snapshot is not a feature (it needs an id, key, version and type)", i)
+			return nil, safe.New(fmt.Sprintf("feature %d of the snapshot is not a feature (it needs an id, key, version and type)", i))
 		}
 	}
 	return &FeatureSnapshot{SHA: sha, Features: features}, nil

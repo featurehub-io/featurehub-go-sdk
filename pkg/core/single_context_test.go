@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/interfaces"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/interfaces"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -72,7 +72,8 @@ func dessertFor(header string) string {
 	return "kwong pastry for " + header
 }
 
-// newContextProvider is a server-evaluated provider fed by a contextSource, initialised for Ling's context:
+// newContextProvider is a server-evaluated provider fed by a contextSource, initialised for its one user, Ling, in Thailand. (Such a
+// provider is for one user, whose own attributes may change.)
 func newContextProvider(t *testing.T, delay func(header string) time.Duration) (*Config, *contextSource) {
 	t.Helper()
 	source := &contextSource{delay: delay}
@@ -86,35 +87,35 @@ func newContextProvider(t *testing.T, delay func(header string) time.Duration) (
 }
 
 var (
-	lingContext = openfeature.FlattenedContext{openfeature.TargetingKey: "ling", "country": "thailand"}
-	ormContext  = openfeature.FlattenedContext{openfeature.TargetingKey: "orm", "country": "thailand"}
+	thailandContext = openfeature.FlattenedContext{openfeature.TargetingKey: "ling", "country": "thailand"}
+	laosContext     = openfeature.FlattenedContext{openfeature.TargetingKey: "ling", "country": "laos"}
 )
 
 const (
-	lingHeader = "country=thailand,userkey=ling"
-	ormHeader  = "country=thailand,userkey=orm"
+	thailandHeader = "country=thailand,userkey=ling"
+	laosHeader     = "country=laos,userkey=ling"
 )
 
 func TestTheInitContextResolvesWithoutAChange(t *testing.T) {
 	config, source := newContextProvider(t, nil)
 
-	result := config.StringEvaluation(context.Background(), "dessert", "none", lingContext)
+	result := config.StringEvaluation(context.Background(), "dessert", "none", thailandContext)
 
-	assert.Equal(t, dessertFor(lingHeader), result.Value)
+	assert.Equal(t, dessertFor(thailandHeader), result.Value)
 	assert.NoError(t, result.Error())
-	assert.Equal(t, 1, source.changesFor(lingHeader), "only Init sent it")
+	assert.Equal(t, 1, source.changesFor(thailandHeader), "only Init sent it")
 }
 
-// The protocol's single-context check, for an asynchronous SDK: resolutions for two contexts made at once each get
+// The protocol's single-context check, for an asynchronous SDK: resolutions for two contexts of its user made at once each get
 // their own context's value, never the other's.
 func TestEachContextGetsItsOwnFeatures(t *testing.T) {
 	config, _ := newContextProvider(t, func(string) time.Duration { return 5 * time.Millisecond })
 
 	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {
-		evaluationContext, header := lingContext, lingHeader
+		evaluationContext, header := thailandContext, thailandHeader
 		if i%2 == 1 {
-			evaluationContext, header = ormContext, ormHeader
+			evaluationContext, header = laosContext, laosHeader
 		}
 		wg.Add(1)
 		go func() {
@@ -131,22 +132,22 @@ func TestEachContextGetsItsOwnFeatures(t *testing.T) {
 // the next resolution for that context waits again, and the source is asked once.
 func TestAContextWhoseFeaturesAreLateIsNotReady(t *testing.T) {
 	config, source := newContextProvider(t, func(header string) time.Duration {
-		if header == ormHeader {
+		if header == laosHeader {
 			return 300 * time.Millisecond
 		}
 		return 0
 	})
 	config.WithWaitForData(100 * time.Millisecond)
 
-	late := config.StringEvaluation(context.Background(), "dessert", "none", ormContext)
+	late := config.StringEvaluation(context.Background(), "dessert", "none", laosContext)
 	assert.Equal(t, "none", late.Value)
 	assert.Equal(t, openfeature.ErrorReason, late.Reason)
 	assert.ErrorContains(t, late.Error(), string(openfeature.ProviderNotReadyCode))
 
 	require.Eventually(t, func() bool {
-		return config.StringEvaluation(context.Background(), "dessert", "none", ormContext).Value == dessertFor(ormHeader)
+		return config.StringEvaluation(context.Background(), "dessert", "none", laosContext).Value == dessertFor(laosHeader)
 	}, 2*time.Second, 20*time.Millisecond)
-	assert.Equal(t, 1, source.changesFor(ormHeader), "the source is asked once")
+	assert.Equal(t, 1, source.changesFor(laosHeader), "the source is asked once")
 }
 
 // Once the source has stopped for good, only the context the features belong to resolves: any other is
@@ -155,14 +156,14 @@ func TestAfterAStopOnlyTheHeldContextResolves(t *testing.T) {
 	config, source := newContextProvider(t, nil)
 	source.stopped.Store(true)
 
-	other := config.StringEvaluation(context.Background(), "dessert", "none", ormContext)
+	other := config.StringEvaluation(context.Background(), "dessert", "none", laosContext)
 	assert.Equal(t, "none", other.Value)
 	assert.ErrorContains(t, other.Error(), string(openfeature.ProviderNotReadyCode))
-	assert.Zero(t, source.changesFor(ormHeader), "nothing is fetched")
+	assert.Zero(t, source.changesFor(laosHeader), "nothing is fetched")
 
-	held := config.StringEvaluation(context.Background(), "dessert", "none", lingContext)
+	held := config.StringEvaluation(context.Background(), "dessert", "none", thailandContext)
 	assert.NoError(t, held.Error())
-	assert.Equal(t, dessertFor(lingHeader), held.Value, "the held context still resolves")
+	assert.Equal(t, dessertFor(thailandHeader), held.Value, "the held context still resolves")
 }
 
 // An edge client that doesn't say which context its features are for (ProcessFeatures) is taken to be serving the
@@ -172,38 +173,38 @@ func TestFeaturesOfNoKnownContextServeTheActiveOne(t *testing.T) {
 	config := NewConfig("http://isaan.example", serverEvaluatedKey, newReadyMockEdgeProvider(mockClient)).ActiveRest(0)
 	require.NoError(t, config.Init(openfeature.NewEvaluationContext("ling", nil)))
 
-	result := config.BooleanEvaluation(context.Background(), "ling", false, ormContext)
+	result := config.BooleanEvaluation(context.Background(), "ling", false, laosContext)
 	assert.NoError(t, result.Error())
-	assert.Equal(t, []string{"userkey=ling", ormHeader}, mockClient.contextChangeArgs, "the change is still sent")
+	assert.Equal(t, []string{"userkey=ling", laosHeader}, mockClient.contextChangeArgs, "the change is still sent")
 }
 
 // A second Init with another context waits for that context's features (the protocol's providers.initialisation):
 func TestInitWithANewContextWaitsForItsFeatures(t *testing.T) {
 	config, source := newContextProvider(t, func(header string) time.Duration {
-		if header == ormHeader {
+		if header == laosHeader {
 			return 100 * time.Millisecond
 		}
 		return 0
 	})
 
-	require.NoError(t, config.Init(openfeature.NewEvaluationContext("orm", map[string]any{"country": "thailand"})))
+	require.NoError(t, config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"country": "laos"})))
 
-	assert.Equal(t, 1, source.changesFor(ormHeader))
-	result := config.StringEvaluation(context.Background(), "dessert", "none", ormContext)
-	assert.Equal(t, dessertFor(ormHeader), result.Value, "Init returned with the new context's features")
+	assert.Equal(t, 1, source.changesFor(laosHeader))
+	result := config.StringEvaluation(context.Background(), "dessert", "none", laosContext)
+	assert.Equal(t, dessertFor(laosHeader), result.Value, "Init returned with the new context's features")
 }
 
 // ... and one whose features don't arrive in time is a GENERAL error, not success with the old context's features:
 func TestInitWithANewContextThatIsLateIsAGeneralError(t *testing.T) {
 	config, _ := newContextProvider(t, func(header string) time.Duration {
-		if header == ormHeader {
+		if header == laosHeader {
 			return time.Hour
 		}
 		return 0
 	})
 	config.WithWaitForData(100 * time.Millisecond)
 
-	err := config.Init(openfeature.NewEvaluationContext("orm", map[string]any{"country": "thailand"}))
+	err := config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"country": "laos"}))
 
 	var initErr *openfeature.ProviderInitError
 	require.ErrorAs(t, err, &initErr)

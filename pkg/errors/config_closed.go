@@ -8,5 +8,5 @@ func NewErrConfigClosed() *ErrConfigClosed {
 }
 
 func (e *ErrConfigClosed) Error() string {
-	return "config is closed"
+	return "the FeatureHub provider has been shut down: create a new provider"
 }

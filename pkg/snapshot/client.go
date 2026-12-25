@@ -13,10 +13,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/core"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/interfaces"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/safe"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/interfaces"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/sirupsen/logrus"
 )
 
@@ -55,6 +56,7 @@ type Client struct {
 	started     bool       // Connect has been called
 	finished    int        // how many requests have finished for the context they were made for, whatever they came to
 	before      int        // finished, when the context last changed
+	failure     error      // why the last request for the current context failed, unless it has been asked for again since
 	timer       *time.Timer
 
 	stopped    atomic.Bool
@@ -76,7 +78,7 @@ func NewClient(config *core.Config, repository interfaces.InternalRepository) (*
 	}
 	parsed, err := url.Parse(snapshotURL)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return nil, errors.NewErrBadConfig(fmt.Sprintf("invalid snapshot URL %q", config.Snapshot.URL))
+		return nil, errors.NewErrBadConfig("the snapshot URL is not valid: it needs a scheme and a host")
 	}
 
 	httpClient := config.Snapshot.HTTPClient
@@ -158,6 +160,7 @@ func (c *Client) ContextChange(header string) {
 		c.changes++
 	}
 	wanted, seen := c.started && !c.loaded, c.finished
+	c.failure = nil
 	c.mu.Unlock()
 	if !wanted {
 		return
@@ -167,6 +170,13 @@ func (c *Client) ContextChange(header string) {
 			c.logger.WithError(err).Error("featurehub: could not fetch the feature snapshot for the new context")
 		}
 	}()
+}
+
+// RequestFailed implements interfaces.RequestReporter.
+func (c *Client) RequestFailed() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.failure
 }
 
 // Close stops the client for good, aborting a request in progress.
@@ -295,17 +305,21 @@ func (c *Client) requestAfter(seen int) error {
 }
 
 // requestLocked makes a request, unless the last response is still fresh and force is false. requestMu must be held.
-func (c *Client) requestLocked(force bool) error {
+// No error has the URL's query, user or password in it, or the context.
+func (c *Client) requestLocked(force bool) (err error) {
 	if c.stopped.Load() {
 		return nil
 	}
 	started := time.Now()
 	// read before the context is, so that a change in between is seen as one made since (and this request's response as
 	// answering nobody who asked for the new context)
-	c.mu.Lock()
-	changes := c.changes
-	c.mu.Unlock()
-	requestURL, header := c.requestFor()
+	changes, requestURL, header, told := c.nextRequest()
+	if !told {
+		// the context has just changed, and ContextChange is about to say so: a request made before it does would be
+		// taken for the last context's, and made again
+		c.config.AwaitContextChange()
+		changes, requestURL, header, _ = c.nextRequest()
+	}
 
 	c.mu.Lock()
 	if !force && started.Before(c.nextAllowed) {
@@ -321,6 +335,7 @@ func (c *Client) requestLocked(force bool) error {
 		c.mu.Lock()
 		if c.changes == changes { // (one for a context that has since changed answers nobody)
 			c.finished++
+			c.failure = err
 		}
 		c.mu.Unlock()
 	}()
@@ -331,13 +346,16 @@ func (c *Client) requestLocked(force bool) error {
 		ctx, cancel = context.WithTimeout(ctx, c.options.RequestTimeout)
 		defer cancel()
 	}
+	source := safe.URL(requestURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 	if err != nil {
-		return c.failed(err)
+		return c.failed(fmt.Errorf("fetching features from %s: %w", source, safe.Error(err)))
 	}
 	req.Header.Set("Accept", "application/json")
 	for name, value := range c.options.Headers {
-		req.Header.Set(name, value)
+		if !strings.EqualFold(name, "If-None-Match") { // the client's own only: another would pin it to an old snapshot
+			req.Header.Set(name, value)
+		}
 	}
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
@@ -345,30 +363,37 @@ func (c *Client) requestLocked(force bool) error {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		if c.stopped.Load() {
-			return nil // closed while waiting
+		if c.superseded(requestURL, changes) {
+			return nil
 		}
-		return c.failed(fmt.Errorf("fetching features from %s: %w", requestURL, err))
+		return c.failed(fmt.Errorf("fetching features from %s: %w", source, safe.Error(err)))
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return c.failed(fmt.Errorf("reading features from %s: %w", requestURL, err))
+		if c.superseded(requestURL, changes) {
+			return nil
+		}
+		return c.failed(fmt.Errorf("reading features from %s: %w", source, safe.Error(err)))
 	}
 
-	// the context changed while waiting: these features are for the old one
-	if c.RequestURL() != requestURL || c.stopped.Load() {
-		return nil
+	status := resp.StatusCode
+	rejected := status >= 400 && status < 500 && status != http.StatusTooManyRequests // (your own server may rate-limit)
+	if rejected {
+		c.config.AwaitContextChange()
+	}
+	if c.superseded(requestURL, changes) {
+		return nil // the features, or the rejection, are for the old context
 	}
 
-	switch status := resp.StatusCode; {
+	switch {
 	case status == http.StatusNotModified:
 		c.fresh(started)
 		return nil
 	case status == http.StatusOK:
 		snapshot, err := models.DecodeFeatureSnapshot(body)
 		if err != nil {
-			return c.failed(fmt.Errorf("features from %s: %w", requestURL, err))
+			return c.failed(fmt.Errorf("features from %s: %w", source, safe.Error(err)))
 		}
 		c.mu.Lock()
 		// the server's ETag, else the body's sha quoted, else none (no If-None-Match): the client computes no sha
@@ -386,16 +411,35 @@ func (c *Client) requestLocked(force bool) error {
 		}
 		c.mu.Unlock()
 		return nil
-	case status >= 400 && status < 500 && status != http.StatusTooManyRequests: // your own server may rate-limit
+	case rejected:
 		reason := errors.NewStopReason(errors.ErrKeyRejected, fmt.Sprintf("status %d", status))
 		if c.stop(reason) {
-			c.config.ReportStopped(reason, fmt.Sprintf("%s rejected the request; no further requests will be made", c.url.Redacted()),
+			c.config.ReportStopped(reason, fmt.Sprintf("%s rejected the request; no further requests will be made", safe.URL(c.url.String())),
 				map[string]interface{}{"status": status})
 		}
 		return nil
 	default:
-		return c.failed(fmt.Errorf("fetching features from %s gave %d", requestURL, status))
+		return c.failed(fmt.Errorf("fetching features from %s gave %d", source, status))
 	}
+}
+
+// nextRequest is what the next request is for: how often the context had changed, its URL and x-featurehub header, and
+// whether that is the context this client was last told of:
+func (c *Client) nextRequest() (changes int, requestURL, header string, told bool) {
+	c.mu.Lock()
+	changes, last := c.changes, c.context
+	c.mu.Unlock()
+	requestURL, header = c.requestFor()
+	return changes, requestURL, header, !c.options.SendContext || header == last
+}
+
+// superseded reports whether an answer is no longer wanted: the context has changed since its request (even if it has
+// changed back, as the change asks again), or the client has stopped.
+func (c *Client) superseded(requestURL string, changes int) bool {
+	c.mu.Lock()
+	changed := c.changes != changes
+	c.mu.Unlock()
+	return changed || c.stopped.Load() || c.RequestURL() != requestURL
 }
 
 // fresh records a successful response: no unforced request until the interval after it started.

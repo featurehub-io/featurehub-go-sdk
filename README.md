@@ -48,6 +48,27 @@ context, never more (see [below](#the-evaluation-context-and-rollout-strategies)
 Catch and release (holding feature updates back until the application asks for them) is not supported in the
 Go SDK: updates are applied as soon as they arrive.
 
+Installing
+----------
+
+```bash
+go get github.com/featurehub-io/featurehub-go-sdk/v2
+```
+
+### Moving from version 1
+
+Version 2 is an OpenFeature provider, and has another import path, so nothing changes until you move:
+
+* Import `github.com/featurehub-io/featurehub-go-sdk/v2` (and its packages, such as `.../v2/pkg/core`), and add the
+  OpenFeature Go SDK.
+* The SDK's own client, contexts, notifiers and readiness listener have gone. Register the provider with OpenFeature, and
+  read features with an OpenFeature client, passing the user as an evaluation context (see [Usage](#usage)). Use OpenFeature's
+  events in place of notifiers.
+* `client.New(serverAddress, sdkKey)` makes the provider, and `WithWaitForData` takes how long to wait.
+* The SDK never exits the process: a rejected key is an error from `SetProviderAndWait`, or an event.
+* Rollout strategies are evaluated as every FeatureHub SDK now does, which differs from version 1 in places: see
+  [below](#the-evaluation-context-and-rollout-strategies).
+
 Usage
 -----
 
@@ -58,7 +79,7 @@ Make a provider with your server address and SDK key, set any options, and regis
 
 ```go
 import (
-	client "github.com/featurehub-io/featurehub-go-sdk"
+	client "github.com/featurehub-io/featurehub-go-sdk/v2"
 	"github.com/open-feature/go-sdk/openfeature"
 )
 
@@ -72,6 +93,10 @@ import (
 
 	features := openfeature.NewDefaultClient()
 ```
+
+`WithLogLevel` sets how much the SDK logs (`Info` by default), and `provider.Logger` is the `logrus` logger it logs to. No
+log line, error or event has an SDK key in it, nor the query, user or password of a URL: errors from the network say what
+went wrong, but not where.
 
 If `serverAddress` is empty, `client.New` reads it from the `FEATUREHUB_EDGE_URL` environment variable. If `sdkKey`
 is empty, it reads `FEATUREHUB_CLIENT_API_KEY`, or else `FEATUREHUB_SERVER_API_KEY`. It is not an error for them
@@ -96,7 +121,8 @@ too often. A shorter one (or a negative one), set in code or with `FEATUREHUB_CO
 `Validate` returns it, and the provider fails to initialise. This applies to the snapshot client too.
 
 The exception is `0`, which polls once, when the provider is registered, and never again. The features then stay
-as they were, and a failed request isn't retried. This is deliberate (for example, for short-lived jobs).
+as they were, and a failed request isn't retried: registering the provider then fails at once, rather than waiting for
+features that nothing will ask for again. This is deliberate (for example, for short-lived jobs).
 
 Every request to FeatureHub carries the `sdk_version=2` query parameter (the version of the protocol the SDK
 speaks, not the SDK's release), after the API keys and `contextSha`, so that every FeatureHub SDK sends the same
@@ -112,7 +138,7 @@ at most `WithWaitForData` if it is set; both cover connecting, even to a server 
 arrived by then, it fails (the provider is in OpenFeature's `ERROR` state), but the provider keeps trying, and emits
 `PROVIDER_READY` when they do: a server that is down when your application starts needs nothing from you. Without
 `WithWaitForData`, `SetProviderAndWait` waits for as long as the server is down. `SetProvider` (without waiting)
-initialises the provider in the background. A provider that has been shut down cannot be used again.
+initialises the provider in the background. A provider that has been shut down cannot be used again: create a new one.
 
 ### Requesting Features
 
@@ -181,7 +207,9 @@ contexts):
 
 The well-known names (`session`, `device`, `platform`, `country`, `version`) are recognised in any case.
 Attributes with a nil value are skipped. Values must be strings, numbers, booleans, `time.Time`s, or lists of
-those (see lists below); anything else, such as a map, is an `INVALID_CONTEXT` error. Strategies compare values as
+those (see lists below), or of types made from them (`type Level int`, or a `time.Duration`, which is its number of
+nanoseconds); anything else, such as a map, is an `INVALID_CONTEXT` error. If a well-known name is given in several cases, the
+one written as in the table is used. Strategies compare values as
 their type: a number given as a string (`"28"`) matches a number strategy. Numbers are strict: a string is a number only if it is exactly a decimal number (`"28"`,
 `"-2.5"`), so `"28abc"`, `"1e3"` or `" 28"` never match a number strategy, whatever its condition.
 
@@ -253,12 +281,16 @@ Set the user's context before registering the provider, and read without giving 
 	}
 ```
 
-To act for a different user, close this provider (`openfeature.Shutdown()`), then set their context and register a new
-one.
+The first user key the provider is given (`targetingKey`), when it is registered or else by the first read, is its user. Any
+other is refused with `INVALID_CONTEXT`, nothing is requested for it, and the provider goes on serving its own user. No user
+key at all is another user too, so if the user isn't in OpenFeature's global context, every read must give their key. A user
+who signs in or out is a different user: close this provider (`openfeature.Shutdown()`), then set the new context and register
+a new provider.
 
 That user's own attributes may change (their plan, say). The first read with the changed context fetches its features
 and waits for them, for up to `WithWaitForData` (10 seconds if it isn't set). If they haven't arrived by then, the read
-gets its default value with `PROVIDER_NOT_READY`, and the next one waits again. Reads take turns meanwhile, and none is
+gets its default value with `PROVIDER_NOT_READY`, and the next one waits again. (With a polling interval of 0, a failed
+request is not made again, so reads don't wait for it.) Reads take turns meanwhile, and none is
 answered with the features of a context other than its own. Once FeatureHub has stopped the provider for good (see
 below), only the context of the features it holds is answered; any other is `PROVIDER_NOT_READY`.
 
@@ -285,9 +317,10 @@ The provider emits OpenFeature events, which you can handle with `openfeature.Ad
 The connection stops for good, and does not reconnect, when:
 
 * the server tells it to stop: with an `edge.stale` config event when streaming, or a `236` status when polling.
-  Features already received continue to be served.
+  Features already received continue to be served. (A `236` whose features can't be read is an ordinary failure: they are
+  asked for again.)
 * the server rejects the request with any `4xx` status (`429` included): the SDK key is wrong, or the provider is
-  pointed at the wrong server. Retrying cannot succeed.
+  pointed at the wrong server. Retrying cannot succeed. (A rejection of a context that has since changed is ignored.)
 * the server sends a streaming `failure` event.
 * a streaming connection runs out of reconnect attempts, or gets a status its reconnect policy doesn't retry (see
   [Streaming reconnects](#streaming-reconnects); by default there's no limit, and only a `4xx` isn't retried).
@@ -441,6 +474,8 @@ usual streaming or polling: the updater changes nothing locally.
 	changes.Update(ctx, "checkout-banner", updater.Clear()) // no value (not possible for a flag)
 ```
 
+`updater.WithTimeout` sets how long an update may take, and `updater.WithHTTPClient` the client used, which is never changed.
+
 A JSON feature's value can be given as its JSON text or as a map, slice or struct, which is sent as its JSON text.
 `Update` never returns an error for an HTTP status or a network error: its `Result` has the `Outcome` (`Applied`,
 `Unchanged`, `Invalid`, `Forbidden`, `NotFound`, `NotPossible`, `Unavailable` with a `RetryAfter`, or `Failed`)
@@ -459,7 +494,12 @@ tracing:
 ```
 
 The SDK's own headers win over an extra header of the same name: `x-featurehub` (the context, for a
-server-evaluated key) and `If-None-Match`. A snapshot provider's headers are `SnapshotOptions.Headers` instead.
+server-evaluated key), `If-None-Match` and `Last-Event-ID`. A snapshot provider's headers are `SnapshotOptions.Headers` instead.
+
+### Several environments
+
+A polling provider can hold the features of several environments. Add their SDK keys with `provider.WithSDKKey(key)`: all
+client-evaluated, or all server-evaluated. A stream has one environment, so more keys than one can't be streamed.
 
 Passive REST and polling on read
 --------------------------------
@@ -491,7 +531,7 @@ server's snapshots.
 a client-evaluated SDK key (one with a `*`), so it holds every rollout strategy:
 
 ```go
-import "github.com/featurehub-io/featurehub-go-sdk/pkg/snapshot"
+import "github.com/featurehub-io/featurehub-go-sdk/v2/pkg/snapshot"
 
 	provider := client.New(serverAddress, sdkKey) // a client-evaluated key
 	openfeature.SetProviderAndWait(provider)
@@ -556,7 +596,8 @@ answers every request with `500`. (The same applies to a provider fed by another
   features, otherwise a `PROVIDER_FATAL` error. Other errors are logged, and the next poll (or read, in passive
   mode) retries.
 * `RequestTimeout` limits each request (no limit by default), and `HTTPClient` sets the client used (e.g. one with
-  a proxy).
+  a proxy). An `If-None-Match` in `Headers` is never sent, as it could pin the provider to an old snapshot; don't add one in
+  the client's transport.
 
 Feature Value Interceptors
 --------------------------
@@ -608,6 +649,8 @@ The file path is resolved in order:
 | integer or float | NUMBER (`float64`) |
 | string | STRING |
 | map or sequence | JSON (serialised to a JSON string) |
+| date or time | STRING, as it is written |
+| `null`, or nothing | no value: the feature resolves to the default |
 
 ```yaml
 flagValues:
@@ -623,7 +666,7 @@ flagValues:
 
 ```go
 import (
-    "github.com/featurehub-io/featurehub-go-sdk/pkg/interceptors"
+    "github.com/featurehub-io/featurehub-go-sdk/v2/pkg/interceptors"
 )
 
 provider := client.New(serverAddress, apiKey)

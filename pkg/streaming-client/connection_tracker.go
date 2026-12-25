@@ -4,7 +4,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/internal/limits"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/limits"
 	"github.com/sirupsen/logrus"
 )
 

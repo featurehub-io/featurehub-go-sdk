@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/internal/limits"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/limits"
 )
 
 // TestMain turns the short-connection rule off (10s for applications), so tests can end and reconnect streams at

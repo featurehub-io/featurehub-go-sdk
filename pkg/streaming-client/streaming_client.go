@@ -11,10 +11,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/core"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/interfaces"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/safe"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/interfaces"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/launchdarkly/eventsource"
 	"github.com/sirupsen/logrus"
 )
@@ -62,12 +63,13 @@ func (t headerTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, er
 			resp.Body.Close()
 		}
 		cancel()
-		timeoutErr := fmt.Errorf("no response from %s within %s: %w", req.URL.Host, t.timeout, context.DeadlineExceeded)
+		message := fmt.Sprintf("no response from %s within %s", req.URL.Host, t.timeout)
 		if err != nil && !goerrors.Is(err, context.Canceled) {
 			// keep the transport's own error (e.g. a DNS failure) if it is not just the cancellation
-			return nil, fmt.Errorf("%w: %w", timeoutErr, err)
+			own := safe.Error(err)
+			return nil, safe.New(message+": "+own.Error(), context.DeadlineExceeded, own)
 		}
-		return nil, timeoutErr
+		return nil, safe.New(message, context.DeadlineExceeded)
 	}
 	if err != nil {
 		cancel()
@@ -127,7 +129,7 @@ func (t eventStreamTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	contentType := resp.Header.Get("Content-Type")
 	if mediaType, _, parseErr := mime.ParseMediaType(contentType); contentType != "" && (parseErr != nil || mediaType != "text/event-stream") {
 		resp.Body.Close()
-		return nil, fmt.Errorf("%s answered with Content-Type %q, not an event stream", req.URL.Host, contentType)
+		return nil, safe.New(req.URL.Host + " answered with something that is not an event stream (by its Content-Type)")
 	}
 	if t.tracker != nil {
 		t.tracker.streamOpened()
@@ -193,13 +195,43 @@ func sseHTTPClient(connectTimeout time.Duration, tracker *connectionTracker, eve
 	return &http.Client{Transport: eventStreamTransport{next: headerTimeoutTransport{timeout: connectTimeout}, tracker: tracker, eventID: eventID}}
 }
 
-// eventsourceLogger sends the eventsource library's connection messages (e.g. reconnects) to the debug log:
+// eventsourceLogger sends the eventsource library's connection messages (e.g. reconnects) to the debug log. Their errors
+// can quote the URL, API key included, so they are described by safeError, and other text is left out:
 type eventsourceLogger struct {
 	logger *logrus.Logger
 }
 
-func (l eventsourceLogger) Println(v ...interface{})               { l.logger.Debugln(v...) }
-func (l eventsourceLogger) Printf(format string, v ...interface{}) { l.logger.Debugf(format, v...) }
+func (l eventsourceLogger) Println(v ...interface{}) { l.logger.Debugln(safeArguments(v)...) }
+func (l eventsourceLogger) Printf(format string, v ...interface{}) {
+	l.logger.Debugf(format, safeArguments(v)...)
+}
+
+func safeArguments(arguments []interface{}) []interface{} {
+	described := make([]interface{}, len(arguments))
+	for i, argument := range arguments {
+		switch value := argument.(type) {
+		case error:
+			described[i] = safeError(value)
+		case int, int64, float64, bool, time.Duration:
+			described[i] = value
+		default:
+			described[i] = "(left out)"
+		}
+	}
+	return described
+}
+
+// safeError describes a stream's error for a log line or an event, without the URL or the server's answer, which a
+// SubscriptionError holds:
+func safeError(err error) error {
+	if subscriptionErr, ok := goerrors.AsType[eventsource.SubscriptionError](err); ok && subscriptionErr.Code != 0 {
+		return safe.New(safe.Status(subscriptionErr.Code))
+	}
+	if goerrors.Is(err, eventsource.ErrReadTimeout) {
+		return safe.New("nothing arrived within the read timeout")
+	}
+	return safe.Error(err)
+}
 
 // New wraps NewStreamingClient (as the default / only implementation):
 func New(config *core.Config, repository interfaces.InternalRepository) (*StreamingClient, error) {
@@ -242,8 +274,8 @@ func NewStreamingClient(config *core.Config, repository interfaces.InternalRepos
 	req, err := http.NewRequestWithContext(requestContext, "GET", config.FeaturesURL(), nil)
 	if err != nil {
 		cancelRequest()
-		client.logger.WithError(err).Error("Error preparing request")
-		return nil, err
+		client.logger.WithError(safe.Error(err)).Error("Error preparing request")
+		return nil, errors.NewErrBadConfig("the FeatureHub server address or SDK key can't make a URL: " + safe.Error(err).Error())
 	}
 	client.cancelRequest = cancelRequest
 	client.done = requestContext.Done()
@@ -277,7 +309,7 @@ func (c *StreamingClient) run() {
 		)
 		if err != nil {
 			// the client has been stopped: closed, or by handleStreamError, which has reported it
-			c.logger.WithError(err).Debug("The streaming client stopped before it connected")
+			c.logger.WithError(safeError(err)).Debug("The streaming client stopped before it connected")
 			return
 		}
 		c.events = stream.Events
@@ -321,7 +353,7 @@ func (c *StreamingClient) Connect() {
 
 	// Connect, and handle incoming events (once: a client has one stream):
 	if c.isRunning.CompareAndSwap(false, true) {
-		c.logger.WithField("server_address", c.config.ServerAddress).Info("Subscribing to FeatureHub server")
+		c.logger.WithField("server_address", safe.URL(c.config.ServerAddress)).Info("Subscribing to FeatureHub server")
 		go c.run()
 	}
 

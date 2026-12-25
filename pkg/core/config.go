@@ -9,10 +9,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/internal/limits"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/interfaces"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/limits"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/interfaces"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/sirupsen/logrus"
 )
@@ -68,12 +68,16 @@ type Config struct {
 	readyMu           sync.Mutex                          // guards announceReady, and closing ready
 	ready             chan struct{}                       // closed when the repository first has features
 	announceReady     bool                                // an Init gave up waiting, so becoming ready is announced with an event
+	announceContext   bool                                // the same for an Init that gave up waiting for its context's features
 	contextAttributes atomic.Pointer[map[string][]string] // the active context, for a source that is sent it (nil if none)
 	context           singleContext                       // the one active context, for a source that is sent it
+	user              atomic.Pointer[string]              // the one user's key ("" is anonymous), for a source that is sent the context (nil: not known yet)
 	failed            atomic.Bool                         // the source rejected the provider before it had features: evaluations are PROVIDER_FATAL
-	initsRunning      atomic.Int32                        // Inits in progress
-	staleMu           sync.Mutex                          // guards pendingStale
-	pendingStale      *openfeature.Event                  // a PROVIDER_STALE that happened during Init, emitted once it has returned
+	eventsMu          sync.Mutex                          // guards the fields below, and keeps events in order
+	initsRunning      int                                 // Inits in progress
+	settling          int                                 // Inits that returned less than afterInitDelay ago
+	heldEvents        []openfeature.Event                 // events waiting for Init's result to be recorded (see emitAfterInit)
+	stale             *openfeature.Event                  // the PROVIDER_STALE, once the source has stopped for good
 	// Snapshot, if set, makes the provider get its features from a snapshot server (your own server re-serving
 	// FeatureHub's features, see the snapshot package) instead of from FeatureHub: ServerAddress and SDKKey must
 	// then be empty. Set it before the provider is registered.
@@ -97,6 +101,8 @@ type SnapshotOptions struct {
 	// RequestTimeout limits each whole request; zero is no limit.
 	RequestTimeout time.Duration
 	// HTTPClient is the client requests are made with; nil is http.DefaultClient.
+	// Give headers in Headers, not in its transport: an If-None-Match a transport adds can't be left out, and could
+	// pin the provider to an old snapshot.
 	HTTPClient *http.Client
 }
 
@@ -289,10 +295,10 @@ func (c *Config) closeEdge() {
 
 // Shutdown (called by OpenFeature when the provider is replaced or shut down) closes the edge client, releases all
 // interceptors, nils all internal references, and marks the config as closed: it cannot be initialised again.
-// Idempotent: a Shutdown while another is running waits for it to finish, so interceptors have been closed when
-// any Shutdown returns. Interceptors are closed without any lock held, so their Close may call back into the
-// config (which is then closed). Waits are bounded by CloseTimeout (logged when it runs out), so an interceptor
-// calling Shutdown from its own Close delays Shutdown by at most that long rather than hanging it.
+// Idempotent: a Shutdown while another is running waits for it to finish. Interceptors are closed without any lock held, so their Close may call back into the
+// config (which is then closed). Every wait is bounded by CloseTimeout (logged when it runs out), so
+// an interceptor whose Close hangs, or calls Shutdown itself, delays Shutdown by at most that long. An Init or an evaluation
+// that is waiting for features stops waiting.
 func (c *Config) Shutdown() {
 	timeout := c.CloseTimeout()
 	c.edgeMu.Lock()
@@ -320,6 +326,7 @@ func (c *Config) Shutdown() {
 	state := c.state.Swap(nil)
 	c.repoMu.Unlock()
 	c.edgeMu.Unlock()
+	c.context.arrived() // wakes the evaluations waiting for a context's features
 
 	if state != nil {
 		state.repository.closeWithin(timeout)
@@ -367,8 +374,6 @@ func (c *Config) EdgeType() models.EdgeType {
 	return edgeType
 }
 
-// connect makes and connects the edge client, or sends the header to an existing one. It returns ErrEdgeStopped
-// if the client has stopped for good, and ErrConfigClosed if the config is shut down meanwhile:
 // stopError is the error for an edge client that has stopped for good, or nil if the stop leaves the provider
 // usable: the server told it to stop (236, edge.stale) after it had the features, so it is stale, not failed.
 func (c *Config) stopError(client interfaces.EdgeClient) error {
@@ -381,8 +386,11 @@ func (c *Config) stopError(client interfaces.EdgeClient) error {
 	return errors.NewErrEdgeStopped(reason)
 }
 
-func (c *Config) connect(header *string, attributes map[string][]string) error {
-	client, err := c.edgeClientFor(header, attributes)
+// connect makes and connects the edge client, or sends the context (nil for a source that isn't sent it) to an existing
+// one. It returns ErrEdgeStopped if the client has stopped for good, ErrAnotherUser for a context that is not the
+// user's, and ErrConfigClosed if the config is shut down meanwhile:
+func (c *Config) connect(sent *sentContext) error {
+	client, err := c.edgeClientFor(sent)
 	if client == nil || err != nil {
 		return err
 	}
@@ -403,17 +411,25 @@ func (c *Config) connect(header *string, attributes map[string][]string) error {
 }
 
 // edgeClientFor returns a new edge client that needs connecting, or nil if there is already a client (which is
-// sent the header). It returns ErrEdgeStopped if the client has stopped. Streaming(), ActiveRest() and
+// sent the context). It returns ErrEdgeStopped if the client has stopped. Streaming(), ActiveRest() and
 // PassiveRest() discard the client, so the next connect makes a new one:
-func (c *Config) edgeClientFor(header *string, attributes map[string][]string) (interfaces.EdgeClient, error) {
+func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, error) {
 	c.edgeMu.Lock()
 	defer c.edgeMu.Unlock()
 
 	if c.closed.Load() {
 		return nil, errors.NewErrConfigClosed()
 	}
-	if header != nil {
-		c.setActiveContext(*header, attributes)
+	if sent != nil {
+		// a context with no user key is nobody's: it doesn't say who the user is, nor replace the context of one who is
+		// known (when the provider is registered again, for another domain, with a global context that names no user)
+		if user := c.user.Load(); sent.user == "" && user != nil && *user != "" {
+			sent = &sentContext{header: c.context.activeHeader(), attributes: c.ContextAttributes(), user: *user}
+		}
+		if sent.user != "" && !c.isUser(sent.user) {
+			return nil, errors.ErrAnotherUser
+		}
+		c.setActiveContext(sent)
 	}
 
 	// An existing edge client is already connected, so it is not connected again. One that has stopped for good
@@ -422,14 +438,15 @@ func (c *Config) edgeClientFor(header *string, attributes map[string][]string) (
 		if c.client.Stopped() {
 			return nil, c.stopError(c.client)
 		}
-		if header != nil {
-			c.client.ContextChange(*header)
+		if sent != nil {
+			c.client.ContextChange(sent.header)
 		}
 		return nil, nil
 	}
 
 	// closed was checked under edgeMu, which Close needs, so the repository is never nil here
 	repository := c.repo()
+	c.newConnection(repository) // an earlier client's end is not this one's
 	client, err := c.EdgeProvider(c, repository)
 	if err != nil {
 		return nil, err
@@ -442,10 +459,20 @@ func (c *Config) edgeClientFor(header *string, attributes map[string][]string) (
 		return nil, c.stopError(client)
 	}
 
-	if header != nil {
-		client.ContextChange(*header)
+	if sent != nil {
+		client.ContextChange(sent.header)
 	}
 	return client, nil
+}
+
+// newConnection forgets how an earlier edge client stopped (it was rejected, or the environment was stale), as a new one
+// starts afresh:
+func (c *Config) newConnection(repository *ClientFeatureHubRepository) {
+	c.failed.Store(false)
+	c.eventsMu.Lock()
+	c.stale = nil
+	c.eventsMu.Unlock()
+	repository.connection.reset()
 }
 
 // Validate can be called to check various config options:
@@ -474,6 +501,9 @@ func (c *Config) Validate() error {
 	if len(strings.Split(c.SDKKey, "/")) < 2 {
 		return errors.NewErrBadConfig("Invalid SDKKey format")
 	}
+	if err := c.validateAdditionalKeys(); err != nil {
+		return err
+	}
 
 	// ServerAddress shouldn't be empty:
 	if len(c.ServerAddress) == 0 {
@@ -490,6 +520,26 @@ func (c *Config) Validate() error {
 		return errors.NewErrBadConfig(fmt.Sprintf("a server-evaluated SDK key (one without a \"*\") can't be streamed: call ActiveRest(interval) or PassiveRest(interval), or set %s or %s", EnvConnectType, EnvConnectInterval))
 	}
 
+	return nil
+}
+
+// validateAdditionalKeys checks the keys added with WithSDKKey, which are only used when polling, and are all evaluated in
+// the same place as the first. (No message has a key in it.)
+func (c *Config) validateAdditionalKeys() error {
+	if len(c.additionalSDKKeys) == 0 {
+		return nil
+	}
+	if c.EdgeType() == models.EdgeStreaming {
+		return errors.NewErrBadConfig("several SDK keys (WithSDKKey) can't be streamed, as a stream has one environment: call ActiveRest(interval) or PassiveRest(interval)")
+	}
+	for i, key := range c.additionalSDKKeys {
+		if len(strings.Split(key, "/")) < 2 {
+			return errors.NewErrBadConfig(fmt.Sprintf("Invalid SDKKey format (additional key %d)", i+1))
+		}
+		if strings.Contains(key, "*") != strings.Contains(c.SDKKey, "*") {
+			return errors.NewErrBadConfig("the SDK keys must all be client-evaluated (with a \"*\") or all server-evaluated")
+		}
+	}
 	return nil
 }
 
@@ -551,10 +601,14 @@ func (c *Config) ReportStopped(reason error, message string, details map[string]
 			logMessage += " - the environment is stale"
 		}
 		logger.WithError(reason).WithFields(details).Warn(logMessage + " - the features already received will continue to be served, but will not be updated again")
-		c.emitStale(openfeature.Event{
+		event := openfeature.Event{
 			EventType:            openfeature.ProviderStale,
 			ProviderEventDetails: openfeature.ProviderEventDetails{Message: message, EventMetadata: metadata},
-		})
+		}
+		c.eventsMu.Lock()
+		c.stale = &event
+		c.eventsMu.Unlock()
+		c.emitAfterInit(event)
 		return
 	}
 
@@ -575,9 +629,12 @@ func (c *Config) ReportStopped(reason error, message string, details map[string]
 	})
 }
 
-// WithLogLevel adds a logLevel to the config:
+// WithLogLevel sets how much the SDK logs (info by default): the level of the config's Logger.
 func (c *Config) WithLogLevel(logLevel logrus.Level) interfaces.FeatureHubConfig {
 	c.LogLevel = logLevel
+	if c.Logger != nil {
+		c.Logger.SetLevel(logLevel)
+	}
 	return c
 }
 
@@ -732,7 +789,7 @@ func (c *Config) validateSnapshot() error {
 	switch {
 	case c.Snapshot.URL == "":
 		return errors.NewErrBadConfig("the snapshot URL is required")
-	case c.ServerAddress != "" || c.SDKKey != "":
+	case c.ServerAddress != "" || c.SDKKey != "" || len(c.additionalSDKKeys) != 0:
 		return errors.NewErrBadConfig("a snapshot URL can't be used with a server address or SDK key")
 	case c.EdgeType() == models.EdgeStreaming:
 		return errors.NewErrBadConfig(fmt.Sprintf("a snapshot can't be streamed: call ActiveRest(interval) or PassiveRest(interval), or set %s (and %s=passive for passive polling)", EnvConnectInterval, EnvConnectType))
@@ -835,7 +892,8 @@ func (c *Config) FeaturesURL() string {
 }
 
 // WithSDKKey adds an additional SDK key to the config. Additional keys are appended
-// as extra apiKey= query parameters in polling requests, enabling multi-environment polling.
+// as extra apiKey= query parameters in polling requests, enabling multi-environment polling. They can't be streamed, and
+// must be client-evaluated if the first key is, server-evaluated if it is: otherwise validation fails.
 func (c *Config) WithSDKKey(key string) interfaces.FeatureHubConfig {
 	c.additionalSDKKeys = append(c.additionalSDKKeys, key)
 	return c

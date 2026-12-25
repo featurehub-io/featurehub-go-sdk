@@ -3,15 +3,15 @@ package pollingclient
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/featurehub-io/featurehub-go-sdk/internal/limits"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/limits"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/core"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/core"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/interfaces"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/interfaces"
 	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -113,7 +113,7 @@ func TestSnapshotRoundTripEvaluatedLocally(t *testing.T) {
 	ts := recorder.start(t, NewHandler(server, WithStrategiesWithoutContext()))
 
 	provider := newSnapshotProvider(t, core.SnapshotOptions{URL: ts.URL + "/features", Headers: map[string]string{"X-Gateway-Key": "kwong"}}, true, time.Hour)
-	require.NoError(t, provider.init(t, "lingling", map[string]any{"country": "nz"}))
+	require.NoError(t, provider.init(t, "ling", map[string]any{"country": "nz"}))
 
 	serverSHA, _ := server.FeaturesSHA()
 	clientSHA, _ := provider.FeaturesSHA()
@@ -157,9 +157,9 @@ func TestSnapshotSendsTheContextAndFollowsAContextChange(t *testing.T) {
 	ts := recorder.start(t, NewHandler(server))
 	provider := newSnapshotProvider(t, core.SnapshotOptions{URL: ts.URL + "/features", SendContext: true}, true, time.Hour)
 
-	require.NoError(t, provider.init(t, "lingling", map[string]any{"country": "nz"}))
-	lingling := openfeature.FlattenedContext{openfeature.TargetingKey: "lingling", "country": "nz"}
-	result := provider.StringEvaluation(context.Background(), "colour", "none", lingling)
+	require.NoError(t, provider.init(t, "ling", map[string]any{"country": "nz"}))
+	inNZ := openfeature.FlattenedContext{openfeature.TargetingKey: "ling", "country": "nz"}
+	result := provider.StringEvaluation(context.Background(), "colour", "none", inNZ)
 	assert.Equal(t, "green", result.Value, "the server evaluated it for the context sent")
 	assert.Equal(t, openfeature.TargetingMatchReason, result.Reason)
 	assert.Equal(t, "nz", result.Variant, "the server's v is the variant")
@@ -172,13 +172,13 @@ func TestSnapshotSendsTheContextAndFollowsAContextChange(t *testing.T) {
 	assert.NotEmpty(t, seen[1].ifNoneMatch)
 
 	// a new context is fetched straight away, without the old URL's ETag
-	require.NoError(t, provider.init(t, "orm", map[string]any{"country": "au"}))
+	require.NoError(t, provider.init(t, "ling", map[string]any{"country": "au"}))
 	require.Eventually(t, func() bool { return len(recorder.seen()) == 3 }, 2*time.Second, 10*time.Millisecond)
 	assert.Empty(t, recorder.seen()[2].ifNoneMatch, "the first request for a new context carries no If-None-Match")
 	assert.Contains(t, recorder.seen()[2].url, "country=au")
 	assert.Eventually(t, func() bool {
-		orm := openfeature.FlattenedContext{openfeature.TargetingKey: "orm", "country": "au"}
-		return provider.StringEvaluation(context.Background(), "colour", "none", orm).Value == "blue"
+		inAU := openfeature.FlattenedContext{openfeature.TargetingKey: "ling", "country": "au"}
+		return provider.StringEvaluation(context.Background(), "colour", "none", inAU).Value == "blue"
 	}, 2*time.Second, 10*time.Millisecond)
 }
 

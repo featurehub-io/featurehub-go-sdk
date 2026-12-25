@@ -10,8 +10,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 )
 
 // Source is what a snapshot server serves from: a *core.Config (the FeatureHub provider), connected to FeatureHub

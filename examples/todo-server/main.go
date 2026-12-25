@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	client "github.com/featurehub-io/featurehub-go-sdk"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/snapshot"
+	client "github.com/featurehub-io/featurehub-go-sdk/v2"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/snapshot"
 	"github.com/gorilla/mux"
 	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/sirupsen/logrus"
@@ -52,6 +52,10 @@ func main() {
 	provider := client.New("", "")
 	provider.Logger.SetLevel(logrus.TraceLevel)
 	provider.WithWaitForData(10 * time.Second)
+	if !provider.ClientEvaluated() {
+		// a server-evaluated key is for one user, and this server reads features for many
+		log.Fatal("the todo server needs a client-evaluated API key (one with a *), in FEATUREHUB_CLIENT_API_KEY")
+	}
 
 	// connects to FeatureHub and waits for the first features
 	if err := openfeature.SetProviderAndWait(provider); err != nil {
@@ -60,30 +64,36 @@ func main() {
 	defer openfeature.Shutdown()
 	features = openfeature.NewDefaultClient()
 
-	r := mux.NewRouter()
-
-	r.Use(featureContextMiddleware)
-	r.Use(loggingMiddleware)
-	r.Use(corsMiddleware)
-
-	r.HandleFunc("/name/{name}", nameHandler).Methods(http.MethodGet)
-	r.HandleFunc("/foo/{someId}", fooHandler).Methods(http.MethodGet)
-	r.HandleFunc("/health/readiness", healthHandler).Methods(http.MethodGet)
 	// the features, evaluated for the context in the query (e.g. /features?targetingKey=fred&country=nz), for this
 	// server's own clients, such as a browser using a FeatureHub JavaScript SDK pointed at it
 	var snapshotOptions []snapshot.Option
 	if serveStrategiesWithoutContext {
 		snapshotOptions = append(snapshotOptions, snapshot.WithStrategiesWithoutContext())
 	}
-	r.Handle("/features", snapshot.NewHandler(provider, snapshotOptions...)).Methods(http.MethodGet, http.MethodOptions)
+
+	log.Printf("Listening on :%s using %s with an interval of %s", port, provider.EdgeType(), provider.Timeout())
+	log.Fatal(http.ListenAndServe(":"+port, newRouter(snapshot.NewHandler(provider, snapshotOptions...))))
+}
+
+// newRouter is the server's API, with featureSnapshots at /features. The CORS headers go around the router, not in it: its
+// own middleware only runs for the methods of its routes, so it would never see a preflight (OPTIONS) request for a todo.
+func newRouter(featureSnapshots http.Handler) http.Handler {
+	r := mux.NewRouter()
+
+	r.Use(featureContextMiddleware)
+	r.Use(loggingMiddleware)
+
+	r.HandleFunc("/name/{name}", nameHandler).Methods(http.MethodGet)
+	r.HandleFunc("/foo/{someId}", fooHandler).Methods(http.MethodGet)
+	r.HandleFunc("/health/readiness", healthHandler).Methods(http.MethodGet)
+	r.Handle("/features", featureSnapshots).Methods(http.MethodGet)
 	r.HandleFunc("/todo/{user}", listTodoHandler).Methods(http.MethodGet)
 	r.HandleFunc("/todo/{user}", createTodoHandler).Methods(http.MethodPost)
 	r.HandleFunc("/todo/{user}", deleteUserHandler).Methods(http.MethodDelete)
 	r.HandleFunc("/todo/{user}/{id}/resolve", resolveHandler).Methods(http.MethodPut)
 	r.HandleFunc("/todo/{user}/{id}", deleteTodoHandler).Methods(http.MethodDelete)
 
-	log.Printf("Listening on :%s using %s with an interval of %s", port, provider.EdgeType(), provider.Timeout())
-	log.Fatal(http.ListenAndServe(":"+port, r))
+	return corsMiddleware(r)
 }
 
 // featureContextMiddleware puts the user named in the path into OpenFeature's transaction context, so every
@@ -110,7 +120,7 @@ func loggingMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// corsMiddleware adds CORS headers to every response.
+// corsMiddleware adds CORS headers to every response, and answers preflight requests.
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -142,11 +152,20 @@ func fooHandler(w http.ResponseWriter, r *http.Request) {
 
 // healthHandler reports readiness based on whether FeatureHub has delivered data.
 func healthHandler(w http.ResponseWriter, r *http.Request) {
-	if features.State() == openfeature.ReadyState {
+	status := readiness(features.State())
+	w.WriteHeader(status)
+	if status == http.StatusOK {
 		fmt.Fprint(w, "OK")
-		return
 	}
-	w.WriteHeader(http.StatusInternalServerError)
+}
+
+// readiness is the status for a provider's state. A stale provider still serves the features it has, so the server is
+// ready: taking every instance out of service because FeatureHub retired an environment would be an outage.
+func readiness(state openfeature.State) int {
+	if state == openfeature.ReadyState || state == openfeature.StaleState {
+		return http.StatusOK
+	}
+	return http.StatusInternalServerError
 }
 
 // listTodoHandler returns the todo list for a user with feature-processed titles.
@@ -293,12 +312,9 @@ func processTitle(ctx context.Context, title string) string {
 	return newTitle
 }
 
-// userTodos returns the slice of todos for a user, creating it if absent.
-// Caller must hold storeMu.
+// userTodos returns the slice of todos for a user, empty if there are none. It never changes the store, so
+// reading it only takes storeMu's read lock.
 func userTodos(user string) []*Todo {
-	if _, ok := store[user]; !ok {
-		store[user] = make([]*Todo, 0)
-	}
 	return store[user]
 }
 

@@ -1,12 +1,14 @@
 package core
 
 import (
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/open-feature/go-sdk/openfeature"
 )
 
@@ -17,6 +19,9 @@ import (
 //   - the well-known keys session, device, platform, country and version are recognised in any case; a list
 //     value is also kept as a custom attribute of the lowercase name, so strategies match its elements
 //   - every other attribute (email included) is a custom one, its key unchanged
+//   - of one of those given in several cases, the one written as above is used, else the first in byte order (so it is
+//     the same one every time)
+//   - a value of a named type (type Level int, or a time.Duration) is the string, number or boolean it is made of
 //
 // Values must be strings, numbers, booleans, times, or lists of those: anything else (an object, or a list
 // containing one) is an ErrInvalidContext.
@@ -25,7 +30,10 @@ func mapEvaluationContext(targetingKey string, attributes map[string]any) (*mode
 	targetingAttribute, userkeyAttribute := "", ""
 	emptyUserkey := false
 
-	for key, value := range attributes {
+	targetingName := strings.ToLower(openfeature.TargetingKey)
+	chosen := map[string]string{} // which of the keys that differ only in case is used, by lowercase name
+	for _, key := range slices.Sorted(maps.Keys(attributes)) {
+		value := attributes[key]
 		if value == nil {
 			continue
 		}
@@ -33,12 +41,27 @@ func mapEvaluationContext(targetingKey string, attributes map[string]any) (*mode
 			return nil, errors.NewErrInvalidContext(key)
 		}
 		lower := strings.ToLower(key)
+		exact := key == lower && lower != targetingName || key == openfeature.TargetingKey
+		if _, taken := chosen[lower]; !taken || exact {
+			chosen[lower] = key
+		}
+	}
+
+	for key, value := range attributes {
+		if value == nil {
+			continue
+		}
+		lower := strings.ToLower(key)
+		if (wellKnown[lower] || lower == "userkey" || lower == targetingName) && chosen[lower] != key {
+			continue
+		}
+		value = plain(value)
 		if _, isList := models.AsList(value); isList && wellKnown[lower] {
 			// the field holds the list joined by ","; strategies match its elements one by one
 			fhContext.Custom[lower] = value
 		}
 		switch lower {
-		case strings.ToLower(openfeature.TargetingKey):
+		case targetingName:
 			targetingAttribute = wireString(value)
 		case "userkey":
 			userkeyAttribute = wireString(value)
@@ -110,4 +133,38 @@ func primitive(value any) bool {
 		return true
 	}
 	return false
+}
+
+// plain is a value without its named types: a level (type level int) is an int, as strategies match and contexts are
+// sent by the basic types. Times, and values that are plain already, are unchanged.
+func plain(value any) any {
+	if _, ok := value.(time.Time); ok {
+		return value
+	}
+	if list, ok := models.AsList(value); ok {
+		named := false
+		plainList := make([]any, len(list))
+		for i, element := range list {
+			plainList[i] = plain(element)
+			named = named || reflect.TypeOf(plainList[i]) != reflect.TypeOf(element)
+		}
+		if named {
+			return plainList
+		}
+		return value
+	}
+	rv := reflect.ValueOf(value)
+	if basic, ok := basicTypes[rv.Kind()]; ok && rv.Type() != basic {
+		return rv.Convert(basic).Interface()
+	}
+	return value
+}
+
+var basicTypes = map[reflect.Kind]reflect.Type{
+	reflect.String: reflect.TypeFor[string](), reflect.Bool: reflect.TypeFor[bool](),
+	reflect.Int: reflect.TypeFor[int](), reflect.Int8: reflect.TypeFor[int8](), reflect.Int16: reflect.TypeFor[int16](),
+	reflect.Int32: reflect.TypeFor[int32](), reflect.Int64: reflect.TypeFor[int64](),
+	reflect.Uint: reflect.TypeFor[uint](), reflect.Uint8: reflect.TypeFor[uint8](), reflect.Uint16: reflect.TypeFor[uint16](),
+	reflect.Uint32: reflect.TypeFor[uint32](), reflect.Uint64: reflect.TypeFor[uint64](),
+	reflect.Float32: reflect.TypeFor[float32](), reflect.Float64: reflect.TypeFor[float64](),
 }

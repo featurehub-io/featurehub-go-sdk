@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/interfaces"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/interfaces"
 	"github.com/sirupsen/logrus"
 )
 

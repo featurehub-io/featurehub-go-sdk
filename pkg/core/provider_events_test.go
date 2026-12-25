@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/interfaces"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/interfaces"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/open-feature/go-sdk/openfeature/isolated"
 	"github.com/stretchr/testify/assert"
@@ -266,6 +266,7 @@ func TestServerStopAfterInitIsStaleStraightAway(t *testing.T) {
 	provider := NewConfig("http://localhost", "default/env/key*", newReadyMockEdgeProvider(&mockEdgeClient{}))
 	provider.Logger.SetOutput(new(bytes.Buffer))
 	require.NoError(t, provider.Init(openfeature.EvaluationContext{}))
+	time.Sleep(2 * afterInitDelay) // for Init's own result to have been recorded
 
 	provider.ReportStopped(errors.NewStopReason(errors.ErrServerRequestedStop, "status 236"), "stop", nil)
 

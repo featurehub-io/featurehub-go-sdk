@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/core"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/errors"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/interfaces"
-	"github.com/featurehub-io/featurehub-go-sdk/pkg/models"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/interfaces"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/launchdarkly/eventsource"
 	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/sirupsen/logrus"
@@ -201,7 +201,7 @@ func TestFailureEventStopsClientAndCallsFatalErrorHandler(t *testing.T) {
 
 	select {
 	case details := <-called:
-		assert.Equal(t, "bad key", details["message"])
+		assert.Equal(t, map[string]interface{}{"event": "failure"}, details, "without the event's data, which can be anything")
 	case <-time.After(2 * time.Second):
 		t.Fatal("the custom fatal error handler must be called for a failure event")
 	}
