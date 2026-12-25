@@ -174,16 +174,18 @@ func (c *StreamingClient) applyEvent(event eventsource.Event) bool {
 
 	// Delete a feature from our list:
 	case models.FHDeleteFeature:
-		feature := &models.FeatureState{}
+		// only its id and key are needed, so nothing else can make it unreadable
+		var deleted struct {
+			ID  string `json:"id"`
+			Key string `json:"key"`
+		}
 		// (null would decode to nothing, without an error)
-		if err := json.Unmarshal([]byte(event.Data()), feature); err != nil || strings.TrimSpace(event.Data()) == "null" {
+		if err := json.Unmarshal([]byte(event.Data()), &deleted); err != nil || strings.TrimSpace(event.Data()) == "null" {
 			c.logger.WithError(safe.Error(err)).WithField("event", event.Event()).Error("Error unmarshaling SSE payload")
 			return false
 		}
 
-		feature.EnvironmentID = c.config.EnvironmentID()
-
-		c.repository.ProcessDeleteFeature(feature)
+		c.repository.ProcessDeleteFeature(&models.FeatureState{ID: deleted.ID, Key: deleted.Key, EnvironmentID: c.config.EnvironmentID()})
 
 	// Failures (from the FeatureHub server):
 	case models.FHFailure:
@@ -197,7 +199,7 @@ func (c *StreamingClient) applyEvent(event eventsource.Event) bool {
 			return false
 		}
 		if feature == nil {
-			c.logger.WithField("event", event.Event()).Warn("Skipped a feature without an id, key, version or type")
+			c.logger.WithField("event", event.Event()).Warn("Skipped a feature without an id, key, type or version that is a number")
 			return true
 		}
 

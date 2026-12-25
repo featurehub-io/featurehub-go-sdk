@@ -31,6 +31,12 @@ func TestStreamingNeverLogsTheURLOrTheServersText(t *testing.T) {
 	for name, answer := range map[string]http.HandlerFunc{
 		"rejected": func(w http.ResponseWriter, r *http.Request) { http.Error(w, "no such key: "+r.URL.String(), 404) },
 		"failed":   func(w http.ResponseWriter, r *http.Request) { http.Error(w, "hunter2", 503) },
+		// (errors-in-logs: the status's own text, and the Content-Type)
+		"status text": func(w http.ResponseWriter, r *http.Request) {
+			connection, _, _ := w.(http.Hijacker).Hijack()
+			_, _ = io.WriteString(connection, "HTTP/1.1 503 "+r.URL.String()+" hunter2\r\nContent-Type: text/hunter2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			_ = connection.Close()
+		},
 		"not a stream": func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/hunter2")
 		},
@@ -69,6 +75,9 @@ func TestStreamingNeverLogsTheURLOrTheServersText(t *testing.T) {
 			config.Shutdown()
 			require.NotEmpty(t, logged.String())
 			assert.NotContains(t, logged.String(), "hunter2")
+			if name == "status text" {
+				assert.Contains(t, logged.String(), "503")
+			}
 		})
 	}
 }

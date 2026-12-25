@@ -320,6 +320,8 @@ func (c *Client) requestLocked(force bool) (err error) {
 		c.config.AwaitContextChange()
 		changes, requestURL, header, _ = c.nextRequest()
 	}
+	// the context can still change between superseded and the features being applied, which this sees in one step
+	receiver := interfaces.ReceiverFor(c.repository, header)
 
 	c.mu.Lock()
 	if !force && started.Before(c.nextAllowed) {
@@ -404,9 +406,9 @@ func (c *Client) requestLocked(force bool) (err error) {
 		c.etagURL, c.etagChanges = requestURL, changes
 		c.mu.Unlock()
 		c.fresh(started)
-		interfaces.ProcessFeaturesFor(c.repository, header, snapshot.Features)
+		applied := receiver.ProcessFeatures(snapshot.Features)
 		c.mu.Lock()
-		if c.context == header {
+		if applied && c.changes == changes {
 			c.loaded = true
 		}
 		c.mu.Unlock()

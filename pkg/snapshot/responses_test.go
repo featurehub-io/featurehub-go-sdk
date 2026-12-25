@@ -91,6 +91,11 @@ func TestTheSnapshotClientNeverLogsAURL(t *testing.T) {
 		"redirected": func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "http://127.0.0.1:1/?token=hunter2", http.StatusFound)
 		},
+		"status text": func(w http.ResponseWriter, r *http.Request) {
+			connection, _, _ := w.(http.Hijacker).Hijack()
+			_, _ = io.WriteString(connection, "HTTP/1.1 503 "+r.URL.String()+" hunter2\r\nContent-Type: text/hunter2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			_ = connection.Close()
+		},
 		"rejected":   func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "hunter2", 403) },
 		"failed":     func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "hunter2", 500) },
 		"unreadable": func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "hunter2") },
@@ -113,6 +118,9 @@ func TestTheSnapshotClientNeverLogsAURL(t *testing.T) {
 			assert.NotContains(t, err.Error(), "hunter2")
 			assert.NotContains(t, logged.String(), "hunter2")
 			assert.Contains(t, logged.String(), "/snapshot", "the server is still named")
+			if name == "status text" {
+				assert.Contains(t, logged.String(), "503")
+			}
 			for len(provider.EventChannel()) > 0 {
 				assert.NotContains(t, fmt.Sprint(<-provider.EventChannel()), "hunter2")
 			}

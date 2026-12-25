@@ -6,7 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// The vectors of rollout-strategies.yaml 2.1.4, except its three for emoji, where this SDK differs (a "." is a whole one, see
+// The vectors of rollout-strategies.yaml 2.1.5, except its three for emoji, where this SDK differs (a "." is a whole one, see
 // translateRegex), as the specification allows:
 func TestRegexVectors(t *testing.T) {
 	for _, v := range []struct {
@@ -81,5 +81,29 @@ func TestUnicodeVectors(t *testing.T) {
 		matched, err := String(v.conditional, []interface{}{v.value}, v.supplied)
 		assert.NoError(t, err)
 		assert.Equal(t, v.result, matched, "%s %q against %q", v.conditional, v.value, v.supplied)
+	}
+}
+
+// The range vectors rollout-strategies.yaml 2.1.5 added, and the other ways of writing any version:
+func TestAnyVersionAndBuildMetadataInRanges(t *testing.T) {
+	for _, v := range []struct {
+		rangeText, supplied string
+		result              bool
+	}{
+		{"^1.2+build", "1.3.0", true},
+		{"^1.2+build", "2.0.0", false},
+		{"~1.2+build", "1.3.0", false},
+		{"1+build", "1.3.0", true},
+		{"* || >=1.2.3-beta", "1.2.3-beta", false},
+		{"* || >=1.2.3-beta", "1.2.3", true},
+		{"x || >=1.2.3-beta", "1.2.3-beta", false},
+		{"|| >=1.2.3-beta", "1.2.3-beta", false},
+		{">=1.2.3-beta ||", "1.2.3-beta", false},
+		{">=0.0.0 || >=1.2.3-beta", "1.2.3-beta", false},
+		{">=1.2.3-beta || ^3.0.0", "1.2.3-beta", true},
+	} {
+		result, err := SemanticVersion(ConditionalIncludes, []interface{}{v.rangeText}, v.supplied)
+		assert.NoError(t, err)
+		assert.Equal(t, v.result, result, "%s in %q", v.supplied, v.rangeText)
 	}
 }

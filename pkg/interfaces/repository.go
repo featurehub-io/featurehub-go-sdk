@@ -71,8 +71,60 @@ type ContextRepository interface {
 	ProcessFeaturesForContext(header string, features []*models.FeatureState)
 }
 
+// ContextReceiver takes what one request or connection of an edge client brings, for a source that is sent the context.
+// Once the context has changed since the receiver was made, it ignores everything, even if it has changed back to the same
+// one: each change counts on its own (the protocol's transport.context_of_features). Checking that and applying the
+// features are one step. Each method reports whether the receiver was still current.
+type ContextReceiver interface {
+	ProcessFeatures(features []*models.FeatureState) bool
+	ProcessFeature(feature *models.FeatureState) bool
+	ProcessDeleteFeature(feature *models.FeatureState) bool
+	// Current reports whether the context is still the one the receiver was made for. Check it before stopping for good:
+	// a rejection, or a stale environment, for an earlier context says nothing about the current one.
+	Current() bool
+}
+
+// ReceiverRepository is an InternalRepository that makes receivers (see ReceiverFor).
+type ReceiverRepository interface {
+	ReceiverFor(header string) ContextReceiver
+}
+
+// ReceiverFor makes a receiver for a request or connection that is about to be made with a context (its x-featurehub
+// header, "" for none). An edge client that sends the context should make one for each, and give it whatever comes back.
+// ProcessFeaturesFor goes by the header alone, so it takes an answer from before the context changed and changed back for
+// the current one's. A repository that makes no receivers is given everything.
+func ReceiverFor(repository InternalRepository, header string) ContextReceiver {
+	if receivers, ok := repository.(ReceiverRepository); ok {
+		return receivers.ReceiverFor(header)
+	}
+	return plainReceiver{repository: repository, header: header}
+}
+
+type plainReceiver struct {
+	repository InternalRepository
+	header     string
+}
+
+func (r plainReceiver) ProcessFeatures(features []*models.FeatureState) bool {
+	ProcessFeaturesFor(r.repository, r.header, features)
+	return true
+}
+
+func (r plainReceiver) ProcessFeature(feature *models.FeatureState) bool {
+	r.repository.ProcessFeature(feature)
+	return true
+}
+
+func (r plainReceiver) ProcessDeleteFeature(feature *models.FeatureState) bool {
+	r.repository.ProcessDeleteFeature(feature)
+	return true
+}
+
+func (r plainReceiver) Current() bool { return true }
+
 // ProcessFeaturesFor gives a full set of features fetched for a context (its x-featurehub header) to the
-// repository: to ProcessFeaturesForContext if it is a ContextRepository, otherwise to ProcessFeatures.
+// repository: to ProcessFeaturesForContext if it is a ContextRepository, otherwise to ProcessFeatures. Use ReceiverFor
+// instead unless the edge client itself tells the answers from before a change of context apart, by counting the changes.
 func ProcessFeaturesFor(repository InternalRepository, header string, features []*models.FeatureState) {
 	if contextRepository, ok := repository.(ContextRepository); ok {
 		contextRepository.ProcessFeaturesForContext(header, features)

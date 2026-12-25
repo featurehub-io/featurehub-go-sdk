@@ -1,6 +1,7 @@
 package models
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -25,4 +26,33 @@ func TestAFeatureWithAnUnknownAttributeTypeIsKept(t *testing.T) {
 			assert.Nil(t, features[0].Strategies.MatchAt(&Context{Userkey: "fiona"}, features[0].ID, time.Now()))
 		}
 	}
+}
+
+// The protocol's version-not-a-number: a feature whose version is not a number is skipped, and the others are applied.
+func TestAFeatureWhoseVersionIsNotANumberIsSkipped(t *testing.T) {
+	for _, version := range []string{`"kwong"`, `"5"`, `""`, `true`, `{}`, `[5]`, `null`, `1e400`, `1e300`} {
+		t.Run(version, func(t *testing.T) {
+			orm := `{"id":"f2","key":"orm","type":"STRING","value":"kwong","version":` + version + `}`
+			ling := `{"id":"f1","key":"ling","type":"STRING","value":"orm","version":2}`
+			features, err := DecodeFeatures([]byte(`[` + orm + `,` + ling + `]`))
+			require.NoError(t, err)
+			require.Len(t, features, 1)
+			assert.Equal(t, "ling", features[0].Key)
+
+			var environment FeatureEnvironmentCollection
+			require.NoError(t, json.Unmarshal([]byte(`{"id":"env","features":[`+orm+`,`+ling+`]}`), &environment))
+			assert.Len(t, environment.Features, 1)
+
+			feature, err := DecodeFeature([]byte(orm))
+			require.NoError(t, err)
+			assert.Nil(t, feature)
+
+			_, err = DecodeFeatureSnapshot([]byte(`[` + orm + `,` + ling + `]`))
+			assert.Error(t, err, "in a snapshot it is a format error")
+		})
+	}
+	features, err := DecodeFeatures([]byte(`[{"id":"f1","key":"ling","type":"STRING","version":2.9}]`))
+	require.NoError(t, err)
+	require.Len(t, features, 1)
+	assert.EqualValues(t, 2, features[0].Version)
 }

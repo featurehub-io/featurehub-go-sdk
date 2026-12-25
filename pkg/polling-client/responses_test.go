@@ -132,6 +132,12 @@ func TestPollingNeverLogsAURL(t *testing.T) {
 		_ = connection.Close()
 	}))
 	defer broken.Close()
+	odd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		connection, _, _ := w.(http.Hijacker).Hijack()
+		_, _ = io.WriteString(connection, "HTTP/1.1 503 "+r.URL.String()+" hunter2\r\nContent-Type: text/hunter2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		_ = connection.Close()
+	}))
+	defer odd.Close()
 	answering := func(status int, body string) string {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(status)
@@ -141,7 +147,7 @@ func TestPollingNeverLogsAURL(t *testing.T) {
 		return server.URL
 	}
 	for name, url := range map[string]string{
-		"refused": "http://127.0.0.1:1", "dropped": broken.URL, "rejected": answering(403, "hunter2"), "failed": answering(500, "hunter2"),
+		"refused": "http://127.0.0.1:1", "dropped": broken.URL, "status text": odd.URL, "rejected": answering(403, "hunter2"), "failed": answering(500, "hunter2"),
 		"unreadable": answering(200, "hunter2"), "wrong shape": answering(200, `"hunter2"`), "odd key": answering(200, `[{"id":"e","features":[{"id":"1","key":"http://x/?hunter2","version":1,"type":"hunter2","value":"hunter2"}]}]`),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -154,6 +160,9 @@ func TestPollingNeverLogsAURL(t *testing.T) {
 			client.Connect()
 			assert.NotEmpty(t, logged.String())
 			assert.NotContains(t, logged.String(), "hunter2")
+			if name == "status text" {
+				assert.Contains(t, logged.String(), "503")
+			}
 			for _, reason := range []error{client.StopReason(), client.RequestFailed()} {
 				if reason != nil {
 					assert.NotContains(t, reason.Error(), "hunter2")

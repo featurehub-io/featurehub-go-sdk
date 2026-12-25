@@ -275,3 +275,30 @@ func TestASingleFeatureDoesNotMakeTheProviderReady(t *testing.T) {
 	assert.True(t, repository.IsReady())
 	assert.Equal(t, "single", config.StringEvaluation(t.Context(), "pastry", "none", nil).Value, "the newer version is kept")
 }
+
+// The protocol's transport.context_of_features, for an edge client of the application's own: whatever was asked for before
+// the plan changed to paid and back to free is for an earlier context, though the header is the same again.
+func TestAReceiverFromBeforeTheContextChangedAndBackIsIgnored(t *testing.T) {
+	config, source := newPlanProvider(t)
+	old := interfaces.ReceiverFor(source.repository, freeHeader)
+	assert.True(t, old.Current())
+	assert.True(t, old.ProcessFeature(pastry(6, "newer free value")))
+	assert.Equal(t, "newer free value", readPastry(config, "free").Value)
+
+	assert.ErrorContains(t, readPastry(config, "paid").Error(), string(openfeature.ProviderNotReadyCode))
+	assert.False(t, old.Current())
+	assert.False(t, interfaces.ReceiverFor(source.repository, freeHeader).Current(), "made too late")
+	assert.Equal(t, "newer free value", readPastry(config, "free").Value, "the features held are for free")
+
+	assert.False(t, old.Current())
+	assert.False(t, old.ProcessFeatures([]*models.FeatureState{pastry(7, "late")}))
+	assert.False(t, old.ProcessFeature(pastry(8, "late")))
+	assert.False(t, old.ProcessDeleteFeature(pastry(8, "late")))
+	assert.Equal(t, "newer free value", readPastry(config, "free").Value)
+
+	current := interfaces.ReceiverFor(source.repository, freeHeader)
+	assert.True(t, current.ProcessFeatures([]*models.FeatureState{pastry(4, "free again")}))
+	assert.Equal(t, "free again", readPastry(config, "free").Value)
+	assert.True(t, current.ProcessDeleteFeature(pastry(4, "")))
+	assert.ErrorContains(t, readPastry(config, "free").Error(), string(openfeature.FlagNotFoundCode))
+}

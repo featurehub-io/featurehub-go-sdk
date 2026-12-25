@@ -1,6 +1,7 @@
 package updater
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -52,4 +53,20 @@ func TestAFailedUpdatesErrorHasNoURL(t *testing.T) {
 		require.Error(t, result.Err)
 		assert.NotContains(t, result.String(), "hunter2")
 	}
+}
+
+// The protocol's errors-in-logs: nor does it have the status's own text, or the Content-Type.
+func TestAnUpdatesResultHasNoneOfTheServersText(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		connection, _, _ := w.(http.Hijacker).Hijack()
+		_, _ = io.WriteString(connection, "HTTP/1.1 503 "+r.URL.String()+" hunter2\r\nContent-Type: text/hunter2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		_ = connection.Close()
+	}))
+	defer server.Close()
+	u, err := New(server.URL, "default/env/hunter2")
+	require.NoError(t, err)
+	result := u.Update(t.Context(), "tofu", SetValue(true))
+	assert.Equal(t, http.StatusServiceUnavailable, result.Status)
+	assert.Contains(t, result.String(), "503")
+	assert.NotContains(t, result.String(), "hunter2")
 }

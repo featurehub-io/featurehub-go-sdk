@@ -290,6 +290,9 @@ func (c *Config) closeEdge() {
 	if c.client != nil {
 		c.client.Close()
 		c.client = nil
+		if state := c.state.Load(); state != nil {
+			state.repository.newConnection()
+		}
 	}
 }
 
@@ -447,7 +450,7 @@ func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, error)
 	// closed was checked under edgeMu, which Close needs, so the repository is never nil here
 	repository := c.repo()
 	c.newConnection(repository) // an earlier client's end is not this one's
-	client, err := c.EdgeProvider(c, repository)
+	client, err := c.EdgeProvider(c, &connectionRepository{ClientFeatureHubRepository: repository, connection: repository.newConnection()})
 	if err != nil {
 		return nil, err
 	}

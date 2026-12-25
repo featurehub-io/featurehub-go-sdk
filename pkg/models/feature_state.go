@@ -2,6 +2,8 @@ package models
 
 import (
 	"encoding/json"
+	"math"
+	"strconv"
 
 	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/safe"
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
@@ -22,25 +24,39 @@ type FeatureState struct {
 	Strategies    Strategies        `json:"strategies,omitempty"`    // Rollout strategies, in evaluation order: only for features evaluated locally
 }
 
-// UnmarshalJSON decodes a feature, accepting a version written as any JSON number (truncated to a whole number):
+// UnmarshalJSON decodes a feature, accepting a version written as any JSON number (truncated to a whole number). A version
+// that is anything else, "5" included, is an error (null, or none, is 0: see DecodeFeature for features from FeatureHub).
 func (fs *FeatureState) UnmarshalJSON(data []byte) error {
 	type plain FeatureState
 	var decoded struct {
 		plain
-		Version json.Number `json:"version"`
+		Version json.RawMessage `json:"version"`
 	}
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
 	*fs = FeatureState(decoded.plain)
-	if decoded.Version != "" {
-		version, err := decoded.Version.Float64()
-		if err != nil {
-			return safe.New("a feature has a version that is out of range")
+	if len(decoded.Version) > 0 && string(decoded.Version) != "null" {
+		version, ok := readVersion(decoded.Version)
+		if !ok {
+			return safe.New("a feature has a version that is not a number, or is out of range")
 		}
-		fs.Version = int64(version)
+		fs.Version = version
 	}
 	return nil
+}
+
+// readVersion reads a JSON value as a feature's version, a number, truncated to a whole one. It is false for any other
+// value (none, null and text such as "5" included), and for a number too big to be one.
+func readVersion(data json.RawMessage) (int64, bool) {
+	if len(data) == 0 || (data[0] != '-' && (data[0] < '0' || data[0] > '9')) {
+		return 0, false
+	}
+	version, err := strconv.ParseFloat(string(data), 64)
+	if err != nil || version >= math.MaxInt64 || version <= math.MinInt64 {
+		return 0, false
+	}
+	return int64(version), true
 }
 
 // AsBoolean returns a boolean value for this feature:

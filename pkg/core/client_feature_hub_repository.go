@@ -33,9 +33,11 @@ type ClientFeatureHubRepository struct {
 	connection        connectionEvents                                     // connection_failed and environment_stale, and their listeners
 
 	// guarded by featuresMutex:
-	received bool    // a full set has been received, even an empty one
-	active   *string // the active context (its x-featurehub header), for a source that is sent it (nil if it isn't)
-	awaiting bool    // the active context has changed since the last full set, and its own has not arrived
+	connections int     // counts edge clients, so what a replaced one brings late is ignored (see connectionRepository)
+	received    bool    // a full set has been received, even an empty one
+	active      *string // the active context (its x-featurehub header), for a source that is sent it (nil if it isn't)
+	changes     int     // counts changes of the active context, so one back to an earlier context is seen as a change (see contextReceiver)
+	awaiting    bool    // the active context has changed since the last full set, and its own has not arrived
 }
 
 // featureSet is the features, by key, and their SHA (models.ComputeSHA), published together so a snapshot's SHA
@@ -333,10 +335,7 @@ func (r *ClientFeatureHubRepository) GetInternalString(context context.Context, 
 
 // ProcessFeature updates a single feature from an SSE event payload (version-aware):
 func (r *ClientFeatureHubRepository) ProcessFeature(feature *models.FeatureState) {
-	changed, updated := r.storeFeature(feature)
-	if !updated {
-		return
-	}
+	changed, _ := r.storeFeature(feature, nil)
 
 	// the listener may read features, so it is called without the lock held:
 	r.updated(changed, false)
@@ -345,15 +344,19 @@ func (r *ClientFeatureHubRepository) ProcessFeature(feature *models.FeatureState
 // storeFeature applies a single feature update under featuresMutex. Features are matched by ID, so a feature
 // whose key has changed replaces the one under its old key (unless that one is newer, or its new key holds another
 // feature that this one doesn't replace: then nothing changes). It returns the keys that changed (the new key, and the old
-// one if the key has changed) and whether the update was applied:
-func (r *ClientFeatureHubRepository) storeFeature(feature *models.FeatureState) ([]string, bool) {
+// one if the key has changed; none if it was not applied) and, for one from a receiver, whether that is current:
+func (r *ClientFeatureHubRepository) storeFeature(feature *models.FeatureState, from *contextReceiver) ([]string, bool) {
 	r.featuresMutex.Lock()
 	defer r.featuresMutex.Unlock()
 
+	if !from.isCurrent() {
+		r.logger.Debug("Ignored a feature update for an evaluation context that has since changed, or from an edge client that has been replaced")
+		return nil, false
+	}
 	if r.awaiting {
 		// what is held is still the previous context's, and the new one's full set will have this change
 		r.logger.Debug("Ignored a feature update, as the features for the new evaluation context have not arrived")
-		return nil, false
+		return nil, true
 	}
 
 	log := r.logger.WithField("key", safe.Key(feature.Key))
@@ -364,11 +367,11 @@ func (r *ClientFeatureHubRepository) storeFeature(feature *models.FeatureState) 
 	}
 	if renamed != nil && renamed.Version > feature.Version {
 		log.Debug("Received an old feature from server with a changed key")
-		return nil, false
+		return nil, true
 	}
 	if !replaces(held[feature.Key], feature) {
 		log.Debug("Received an old feature from server")
-		return nil, false
+		return nil, true
 	}
 
 	log.Debug("Received a new feature from server")
@@ -441,7 +444,7 @@ func changedVersion(held, incoming *models.FeatureState) bool {
 // The features are not known to belong to any context, so they are taken to be the active one's: an edge client that
 // sends the context gives its features to ProcessFeaturesForContext instead.
 func (r *ClientFeatureHubRepository) ProcessFeatures(features []*models.FeatureState) {
-	r.processFeatures("", false, features)
+	r.processFeatures("", false, nil, features)
 }
 
 // ProcessFeaturesForContext is ProcessFeatures for features fetched for a context (header is its x-featurehub
@@ -449,15 +452,17 @@ func (r *ClientFeatureHubRepository) ProcessFeatures(features []*models.FeatureS
 // context only answers a resolution from the features of its context. Features for an earlier context than the active
 // one are ignored.
 func (r *ClientFeatureHubRepository) ProcessFeaturesForContext(header string, features []*models.FeatureState) {
-	r.processFeatures(header, true, features)
+	r.processFeatures(header, true, nil, features)
 }
 
-func (r *ClientFeatureHubRepository) processFeatures(context string, forContext bool, features []*models.FeatureState) {
+// processFeatures returns whether the features were for the active context, as far as is known (from is the receiver they
+// came to, if any) and from the current edge client. If not they are ignored:
+func (r *ClientFeatureHubRepository) processFeatures(context string, forContext bool, from *contextReceiver, features []*models.FeatureState) bool {
 	r.featuresMutex.Lock()
-	if forContext && r.active != nil && *r.active != context {
+	if forContext && r.active != nil && *r.active != context || !from.isCurrent() {
 		r.featuresMutex.Unlock()
-		r.logger.Debug("Ignored the features for an evaluation context that has since changed")
-		return
+		r.logger.Debug("Ignored the features for an evaluation context that has since changed, or from an edge client that has been replaced")
+		return false
 	}
 	heldContext, heldKnown := r.featuresContext()
 	contextChanged := r.awaiting || forContext && heldKnown && heldContext != context
@@ -490,6 +495,7 @@ func (r *ClientFeatureHubRepository) processFeatures(context string, forContext 
 	if listener := r.listener.Load(); listener != nil && listener.contextFeatures != nil {
 		listener.contextFeatures()
 	}
+	return true
 }
 
 // contextChanged is told of the active context (its x-featurehub header) of a source that is sent it, before the
@@ -503,6 +509,9 @@ func (r *ClientFeatureHubRepository) contextChanged(header string) {
 		return
 	}
 	r.active = &header
+	if previous != nil {
+		r.changes++
+	}
 	if previous == nil || !r.received {
 		return // the first context: whatever is held is its own
 	}
@@ -528,21 +537,26 @@ func onePerKey(features []*models.FeatureState) map[string]*models.FeatureState 
 
 // ProcessDeleteFeature removes a feature from the cache from an SSE event payload:
 func (r *ClientFeatureHubRepository) ProcessDeleteFeature(feature *models.FeatureState) {
-	if deleted := r.deleteFeature(feature); deleted != "" {
+	if deleted, _ := r.deleteFeature(feature, nil); deleted != "" {
 		r.updated([]string{deleted}, false)
 	}
 }
 
 // deleteFeature removes a feature under featuresMutex, and returns the key it was stored under, or "" if there was
 // none. It is the feature with the same ID (whatever its key), so a late delete never removes another made since with the
-// same key; only if either has no ID is it the one with the same key:
-func (r *ClientFeatureHubRepository) deleteFeature(feature *models.FeatureState) string {
+// same key; only if either has no ID is it the one with the same key. It also returns, for a delete from a receiver, whether
+// that is current:
+func (r *ClientFeatureHubRepository) deleteFeature(feature *models.FeatureState, from *contextReceiver) (string, bool) {
 	r.featuresMutex.Lock()
 	defer r.featuresMutex.Unlock()
 
+	if !from.isCurrent() {
+		r.logger.Debug("Ignored a delete for an evaluation context that has since changed, or from an edge client that has been replaced")
+		return "", false
+	}
 	if r.awaiting {
 		r.logger.Debug("Ignored a delete, as the features for the new evaluation context have not arrived")
-		return ""
+		return "", true
 	}
 	found := findByID(r.featureMap(), feature.ID)
 	if found == nil {
@@ -552,13 +566,13 @@ func (r *ClientFeatureHubRepository) deleteFeature(feature *models.FeatureState)
 	}
 	if found == nil {
 		r.logger.WithField("key", safe.Key(feature.Key)).Debug("Asked to delete a feature that isn't there")
-		return ""
+		return "", true
 	}
 	r.logger.WithField("key", safe.Key(found.Key)).Debug("Deleted a feature")
 	features := r.copyFeatures()
 	delete(features, found.Key)
 	r.publish(features)
-	return found.Key
+	return found.Key, true
 }
 
 // featureSnapshot is a set's features, sorted by key. With no context they are copies as delivered (rollout
