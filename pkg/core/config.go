@@ -432,6 +432,9 @@ func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, error)
 		// known (when the provider is registered again, for another domain, with a global context that names no user)
 		if user := c.user.Load(); sent.user == "" && user != nil && *user != "" {
 			sent = &sentContext{header: c.context.activeHeader(), attributes: c.ContextAttributes(), user: *user}
+		} else if sent.header == "" {
+			// nor does one with nothing in it replace an anonymous user's (when the connection has been replaced, say)
+			sent = &sentContext{header: c.context.activeHeader(), attributes: c.ContextAttributes()}
 		}
 		if sent.user != "" && !c.isUser(sent.user) {
 			return nil, errors.ErrAnotherUser

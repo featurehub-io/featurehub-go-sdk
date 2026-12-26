@@ -1,6 +1,7 @@
 package core
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -105,4 +106,74 @@ func TestAStaleEventStillHeldIsDroppedWithItsConnection(t *testing.T) {
 	require.NoError(t, config.Init(openfeature.EvaluationContext{}))
 	time.Sleep(3 * afterInitDelay)
 	assert.Empty(t, drainEvents(config))
+}
+
+// Checking that a connection has not been replaced and applying what it brought are one step. The versions are all the same,
+// so whichever set is applied last is the one held: the new connection's.
+func TestReplacingAConnectionWhileItsFeaturesArrive(t *testing.T) {
+	for range 300 {
+		var sources []*planSource
+		config := NewConfig("http://isaan.example", clientEvaluatedKey, func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+			sources = append(sources, &planSource{repository: repository})
+			value := "old"
+			if len(sources) > 1 {
+				value = "new"
+			}
+			repository.ProcessFeatures([]*models.FeatureState{pastry(1, value)})
+			return sources[len(sources)-1], nil
+		}).ActiveRest(time.Hour)
+		require.NoError(t, config.Init(openfeature.EvaluationContext{}))
+		old := sources[0].repository
+		done := make(chan struct{})
+		var arriving sync.WaitGroup
+		for range 4 {
+			arriving.Go(func() {
+				for {
+					select {
+					case <-done:
+						return
+					default:
+						old.ProcessFeatures([]*models.FeatureState{pastry(1, "old")})
+						old.ProcessFeature(pastry(1, "old"))
+					}
+				}
+			})
+		}
+		config.ActiveRest(2 * time.Hour)
+		require.NoError(t, config.Init(openfeature.EvaluationContext{}))
+		close(done)
+		arriving.Wait()
+		require.Equal(t, "new", config.StringEvaluation(t.Context(), "pastry", "none", nil).Value)
+		config.Shutdown()
+	}
+}
+
+// A read waiting for its context's features when the connection is replaced gets them from the new one:
+func TestAReadCarriesOnWaitingForTheNewConnection(t *testing.T) {
+	var sources []*planSource
+	config := NewConfig("http://isaan.example", serverEvaluatedKey, func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+		sources = append(sources, &planSource{repository: repository})
+		if len(sources) == 1 {
+			interfaces.ProcessFeaturesFor(repository, freeHeader, []*models.FeatureState{pastry(1, "free value")})
+		}
+		return sources[len(sources)-1], nil
+	}).ActiveRest(time.Hour)
+	config.WithWaitForData(2 * time.Second)
+	t.Cleanup(config.Shutdown)
+	require.NoError(t, config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"plan": "free"})))
+
+	read := make(chan openfeature.StringResolutionDetail, 1)
+	go func() { read <- readPastry(config, "paid") }()
+	require.Eventually(t, func() bool { return config.context.activeHeader() == paidHeader }, time.Second, time.Millisecond)
+	config.ActiveRest(2 * time.Hour)
+	started := make(chan error, 1)
+	go func() { started <- config.Init(openfeature.EvaluationContext{}) }()
+	require.Eventually(t, func() bool { return config.currentEdgeClient() != nil }, time.Second, time.Microsecond)
+	assert.Equal(t, []string{paidHeader}, sources[1].asked)
+	time.Sleep(3 * stopCheckInterval)
+	interfaces.ProcessFeaturesFor(sources[1].repository, paidHeader, []*models.FeatureState{pastry(1, "paid value")})
+	result := <-read
+	assert.NoError(t, result.Error())
+	assert.Equal(t, "paid value", result.Value)
+	assert.NoError(t, <-started)
 }

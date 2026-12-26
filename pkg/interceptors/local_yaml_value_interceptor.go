@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 
+	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/safe"
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/interfaces"
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/sirupsen/logrus"
@@ -93,7 +94,7 @@ func loadLocalYaml(logger *logrus.Logger, paths ...string) map[string]interface{
 			converted, err = convertLocalValue(raw)
 		}
 		if err != nil {
-			logger.WithField("key", key).Error("Failed to convert local YAML value, skipping entry")
+			logger.WithField("key", safe.Key(key)).Error("Failed to convert local YAML value, skipping entry")
 			continue
 		}
 		overrides[key] = converted

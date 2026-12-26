@@ -139,6 +139,8 @@ func (c *Config) contextWait() time.Duration {
 //     context, is PROVIDER_NOT_READY at once. Shutdown ends the wait too.
 //   - If an Init makes another context the active one meanwhile, this one's features won't arrive: it is
 //     PROVIDER_NOT_READY at once.
+//   - If the connection is replaced meanwhile (Streaming, ActiveRest or PassiveRest, then Init), the wait carries on with
+//     the new one.
 //   - Once the source has stopped for good, nothing can be fetched: a change only records the context, and only
 //     the context the features held belong to resolves; any other is PROVIDER_NOT_READY.
 //
@@ -189,7 +191,8 @@ func (c *Config) awaitContext(ctx context.Context, repository *ClientFeatureHubR
 		select {
 		case <-signal:
 		case <-ticker.C:
-			stopped = client.Stopped()
+			client = c.currentEdgeClient() // it may have been replaced, and the new one asked for the same context
+			stopped = client == nil || client.Stopped()
 		case <-timer.C:
 			return nil, notReadyForContext("")
 		case <-ctx.Done():

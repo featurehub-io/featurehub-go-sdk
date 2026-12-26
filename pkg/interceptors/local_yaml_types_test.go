@@ -50,11 +50,28 @@ func TestAParseErrorDoesNotLogTheFilesValues(t *testing.T) {
 	assert.NotContains(t, logged.String(), "hunter2")
 }
 
-// The protocol's errors-in-logs: a parser's message can quote the file.
-func TestAnUndefinedAliasIsNotNamedInTheLog(t *testing.T) {
-	for _, yaml := range []string{"flagValues:\n  a: *hunter2\n", "flagValues:\n  a: [1, {b: *hunter2}]\n", "flagValues:\n  a: !!int hunter2\n", "flagValues:\n  a: !!float hunter2\n", "flagValues:\n  a: {<<: hunter2}\n", "flagValues:\n  \"hunter2: 1\n"} {
-		_, logged := yamlOverride(t, yaml)
-		assert.NotEmpty(t, logged.String(), yaml)
-		assert.NotContains(t, logged.String(), "hunter2", yaml)
+// The protocol's errors-in-logs: a parser's message can quote the file, which none of these may have in the log, whether or
+// not the parser accepts them.
+func TestAnUnreadableFileIsNotQuotedInTheLog(t *testing.T) {
+	for name, yaml := range map[string]string{
+		"undefined alias":        "flagValues:\n  chago: *always-wonder\n",
+		"nested undefined alias": "flagValues:\n  chago: [1, {b: *always-wonder}]\n",
+		"same key twice":         "flagValues:\n  always-wonder: 1\n  always-wonder: 2\n",
+		"nested key twice":       "flagValues:\n  chago: {always-wonder: 1, always-wonder: 2}\n",
+		"unclosed quote":         "flagValues:\n  chago: \"always-wonder\n",
+		"unknown tag":            "flagValues:\n  chago: !always-wonder 1\n",
+		"only text":              "always-wonder",
+		"text as flagValues":     "flagValues: always-wonder",
+		"wrong tag":              "flagValues:\n  chago: !!int always-wonder\n",
+		"bad merge":              "flagValues:\n  chago: {<<: always-wonder}\n",
+		"bad key":                "flagValues:\n  \"http://isaan/?always-wonder\": !!int x\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, logged := yamlOverride(t, yaml)
+			assert.NotContains(t, logged.String(), "always-wonder")
+			if name != "unknown tag" {
+				assert.NotEmpty(t, logged.String())
+			}
+		})
 	}
 }

@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/interfaces"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -135,5 +137,86 @@ func TestReadsDuringAChangeOfContextMakeNoRequestOfTheirOwn(t *testing.T) {
 				assert.LessOrEqual(t, len(seen), 4, "%v", seen) // a reader may have read the old plan just before it changed
 			})
 		}
+	}
+}
+
+// The protocol's replaced-connection-carries-on: a provider that has features carries on with the connection that replaces
+// its own, whose first request has its user's current context.
+func TestAProviderCarriesOnWithItsNewConnection(t *testing.T) {
+	const interval = 100 * time.Millisecond
+	ling := map[string]any{openfeature.TargetingKey: "ling"}
+	for name, test := range map[string]struct {
+		key           string
+		init          openfeature.EvaluationContext // given to the replacement's Init
+		attributes    map[string]any                // the user's, but for the plan
+		between, then string                        // the plan read between the two connections, and after the interval
+	}{
+		"read":                  {key: "default/env/key", init: openfeature.NewEvaluationContext("ling", map[string]any{"plan": "free"}), attributes: ling, then: "free"},
+		"read, no context":      {key: "default/env/key", attributes: ling, then: "free"},
+		"plan changes":          {key: "default/env/key", attributes: ling, then: "paid"},
+		"changed between":       {key: "default/env/key", attributes: ling, between: "paid", then: "paid"},
+		"anonymous":             {key: "default/env/key", then: "free"},
+		"anonymous, between":    {key: "default/env/key", between: "paid", then: "paid"},
+		"client-evaluated read": {key: "default/env/key*", attributes: ling, then: "free"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			evaluated := func(plan string) openfeature.FlattenedContext {
+				flat := openfeature.FlattenedContext{"plan": plan}
+				for name, value := range test.attributes {
+					flat[name] = value
+				}
+				return flat
+			}
+			header := func(plan string) string {
+				switch {
+				case test.key == "default/env/key*":
+					return ""
+				case test.attributes == nil:
+					return "plan=" + plan
+				}
+				return "plan=" + plan + ",userkey=ling"
+			}
+			server := &contextServer{answer: func(_ int, w http.ResponseWriter, r *http.Request) bool {
+				sha := models.ContextSHA(r.Header.Get("x-featurehub"))
+				if r.URL.Query().Get("contextSha") != sha {
+					t.Errorf("the contextSha is not its header's: %s", r.URL)
+				}
+				return false
+			}}
+			provider := providerFor(t, server.start(t).URL)
+			provider.SDKKey = test.key
+			provider.ActiveRest(time.Hour)
+			provider.WithWaitForData(2 * time.Second)
+			first := map[string]any{"plan": "free"}
+			user, _ := test.attributes[openfeature.TargetingKey].(string)
+			require.NoError(t, provider.Init(openfeature.NewEvaluationContext(user, first)))
+			contexts := func() []string {
+				var headers []string
+				for _, request := range server.seen() {
+					headers = append(headers, strings.TrimSpace(strings.TrimSuffix(request, `"tofu"`)))
+				}
+				return headers
+			}
+			read := func(plan string) openfeature.StringResolutionDetail {
+				return provider.StringEvaluation(t.Context(), "dessert", "none", evaluated(plan))
+			}
+			require.Equal(t, header("free"), read("free").Value)
+			require.Equal(t, []string{header("free")}, contexts())
+
+			provider.PassiveRest(interval)
+			current := "free"
+			if test.between != "" {
+				current = test.between
+				_ = read(current)
+			}
+			require.NoError(t, provider.Init(test.init))
+			require.Equal(t, []string{header("free"), header(current)}, contexts())
+			assert.Equal(t, header(current), read(current).Value)
+
+			time.Sleep(interval + 20*time.Millisecond)
+			assert.Equal(t, header(test.then), read(test.then).Value)
+			time.Sleep(interval / 2)
+			assert.Equal(t, []string{header("free"), header(current), header(test.then)}, contexts(), "exactly one more")
+		})
 	}
 }

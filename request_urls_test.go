@@ -145,3 +145,31 @@ func TestTheSnapshotURLWithoutAContext(t *testing.T) {
 		assert.Equal(t, "/shop/?q=char%20siu%01&&%7e=100%25&", (<-requests).uri)
 	}
 }
+
+// The protocol's request-urls.path-escapes: escapes in the host's path arrive as they were given, whatever their case.
+func TestEscapesInTheHostsPathAreSentAsGiven(t *testing.T) {
+	const features = `[{"id":"1","key":"pastry","version":1,"type":"STRING","value":"kwong"}]`
+	server, requests := newRecordingEdge(t, `[{"id":"ling","features":`+features+`}]`, features)
+	host := server.URL + "/a%7eb%7E%2d"
+	for name, provider := range map[string]*core.Config{
+		"polling":   New(host, "default/env/key").PassiveRest(0),
+		"streaming": New(host, "default/env/key*").Streaming(),
+	} {
+		provider.Logger.SetOutput(io.Discard)
+		t.Cleanup(provider.Shutdown)
+		provider.WithWaitForData(2 * time.Second)
+		require.NoError(t, provider.Init(openfeature.EvaluationContext{}), name)
+		assert.True(t, strings.HasPrefix((<-requests).uri, "/a%7eb%7E%2d/features"), name)
+	}
+	update, err := NewFeatureUpdater(host, "default/env/key")
+	require.NoError(t, err)
+	require.Equal(t, updater.Applied, update.Update(t.Context(), "pastry", updater.SetValue("kwong")).Outcome)
+	assert.True(t, strings.HasPrefix((<-requests).uri, "/a%7eb%7E%2d/features/"))
+
+	snapshots, requests := newRecordingSnapshots(t, features)
+	provider := NewSnapshot(core.SnapshotOptions{URL: snapshots.URL + "/a%7eb%7E%2d"}).ActiveRest(0)
+	provider.Logger.SetOutput(io.Discard)
+	t.Cleanup(provider.Shutdown)
+	require.NoError(t, provider.Init(openfeature.EvaluationContext{}))
+	assert.Equal(t, "/a%7eb%7E%2d", (<-requests).uri)
+}
