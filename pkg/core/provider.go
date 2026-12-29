@@ -56,10 +56,10 @@ func (c *Config) Init(evaluationContext openfeature.EvaluationContext) error {
 // error, and the provider goes on serving its user. One with no user key doesn't say who the user is: the first
 // evaluation does. Once the user is known, it is refused as another user's is when Init is called again after it failed.
 //
-// While such a provider is running, Init succeeds, changes nothing and requests nothing: the first evaluation with the
+// While a provider is running, whatever its key, Init succeeds, changes nothing and requests nothing: the first evaluation with the
 // user's changed attributes asks for their features. A provider is running once it has been initialised and has features,
 // until it is shut down, even if its updates have stopped for good. If Streaming, ActiveRest or PassiveRest closed its
-// connection, only Init makes a new one (evaluations don't), with the user's context, and waits for the features as at
+// connection, only Init makes a new one (evaluations don't), with the user's context if it sends one, and waits for the features as at
 // first.
 //
 // It fails with a PROVIDER_FATAL error if FeatureHub stops the connection for good (e.g. the SDK key is rejected)
@@ -86,14 +86,14 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 			}
 		}
 		sent = newSentContext(fhContext)
-		// a provider that is running (and now registered for another domain, say) carries on as it is, with no request: the
-		// next evaluation with the user's changed attributes makes it (the protocol's one_user_enforced.already_running)
-		if c.runningClient() != nil {
-			if sent.user != "" && !c.isUser(sent.user) {
-				return initError(errors.ErrAnotherUser)
-			}
-			return nil
+	}
+	// a provider that is running (and now registered for another domain, say) carries on as it is, with no request: the
+	// next evaluation with the user's changed attributes makes it (the protocol's one_user_enforced.already_running)
+	if c.runningClient() != nil {
+		if sent != nil && sent.user != "" && !c.isUser(sent.user) {
+			return initError(errors.ErrAnotherUser)
 		}
+		return nil
 	}
 	if err := c.connectWithin(ctx, start, sent); err != nil {
 		return err
@@ -106,8 +106,8 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 		if err := c.waitForContext(ctx, start, sent.header); err != nil {
 			return err
 		}
-		c.running.Store(true)
 	}
+	c.running.Store(true)
 	return nil
 }
 

@@ -16,6 +16,7 @@ import (
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/updater"
 	"github.com/open-feature/go-sdk/openfeature"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -35,19 +36,45 @@ func TestInitialisingARunningProviderMakesNoRequest(t *testing.T) {
 		server := newPlanServer(t, nil)
 		config := newConfig(server.URL)
 		if config.EdgeType() == models.EdgePassiveRest {
-			config.PassiveRest(100 * time.Millisecond)
+			config.PassiveRest(400 * time.Millisecond)
 		}
 		config.WithWaitForData(2 * time.Second)
 		require.NoError(t, config.Init(onPlan("free")))
-		time.Sleep(200 * time.Millisecond) // for the passive interval to pass
+		time.Sleep(500 * time.Millisecond) // for the passive interval to pass
 		require.NoError(t, config.Init(openfeature.EvaluationContext{}))
 		require.Error(t, config.Init(openfeature.NewEvaluationContext("orm", nil)))
 		require.NoError(t, config.Init(onPlan("paid")))
 		time.Sleep(100 * time.Millisecond) // for a needless request to arrive
 		assert.Equal(t, map[string]int{"free": 1}, server.counts())
 		assert.Equal(t, dessertOf("paid"), dessert(config, t, "paid").Value)
-		assert.Equal(t, map[string]int{"free": 1, "paid": 1}, server.counts())
+		time.Sleep(100 * time.Millisecond)
+		assert.Equal(t, map[string]int{"free": 1, "paid": 1}, server.counts(), "exactly one request")
 	})
+}
+
+// ... nor with a client-evaluated key, or a snapshot that isn't sent the context, whatever context is given.
+func TestInitialisingARunningClientEvaluatedProviderMakesNoRequest(t *testing.T) {
+	for name, newConfig := range map[string]func(url string) *core.Config{
+		"active polling":  func(url string) *core.Config { return New(url, "default/env/key*").ActiveRest(time.Hour) },
+		"passive polling": func(url string) *core.Config { return New(url, "default/env/key*").PassiveRest(100 * time.Millisecond) },
+		"polling once":    func(url string) *core.Config { return New(url, "default/env/key*").ActiveRest(0) },
+		"passive snapshot": func(url string) *core.Config {
+			return NewSnapshot(core.SnapshotOptions{URL: url + "/snapshot"}).PassiveRest(100 * time.Millisecond)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := newPlanServer(t, nil)
+			config := newConfig(server.URL)
+			t.Cleanup(config.Shutdown)
+			require.NoError(t, config.Init(openfeature.EvaluationContext{}))
+			time.Sleep(150 * time.Millisecond) // for the passive interval to pass
+			for _, given := range []openfeature.EvaluationContext{{}, onPlan("paid"), openfeature.NewEvaluationContext("orm", nil)} {
+				require.NoError(t, config.Init(given))
+			}
+			time.Sleep(50 * time.Millisecond) // for a needless request to arrive
+			assert.Equal(t, 1, server.total())
+		})
+	}
 }
 
 // The protocol's replaced-connection-carries-on: the plan changes while there is no connection, and the new one's first
@@ -116,7 +143,8 @@ func everythingIn(value reflect.Value, seen map[uintptr]bool, out *strings.Build
 // The protocol's stack-traces and urls-in-logs, for a host that is not a valid URL (Go's own error quotes all of it): neither
 // the errors the application is given, written out in full, nor the log has the API key, or the URL's query or password.
 func TestAHostThatIsNotAURLIsNotRepeated(t *testing.T) {
-	for _, host := range []string{"http://kwong:hunter2@bad host", "http://[::1?token=hunter2", "http://isaan/%zz?token=hunter2", "kwong:hunter2@isaan", "http://isaan:hunter2"} {
+	for _, host := range []string{"http://kwong:hunter2@bad host", "http://[::1?token=hunter2", "http://isaan/%zz?token=hunter2", "kwong:hunter2@isaan", "http://isaan:hunter2",
+		"isaan.example/?token=hunter2", "kwong:hunter2@isaan.example:8085/features?token=hunter2", "http://kwong:hunter2/features"} {
 		for name, newConfig := range map[string]func() *core.Config{
 			"streaming":       func() *core.Config { return New(host, "default/env/hunter2*key") },
 			"active polling":  func() *core.Config { return New(host, "default/env/hunter2").ActiveRest(time.Hour) },
@@ -131,10 +159,14 @@ func TestAHostThatIsNotAURLIsNotRepeated(t *testing.T) {
 				config := newConfig()
 				log := &lockedBuffer{}
 				config.Logger.SetOutput(log)
+				config.Logger.SetLevel(logrus.TraceLevel)
 				config.WithWaitForData(100 * time.Millisecond)
-				err := config.Init(openfeature.EvaluationContext{})
+				err := config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"email": "hunter2"}))
 				config.Shutdown()
 				require.Error(t, err)
+				for len(config.EventChannel()) > 0 {
+					assert.NotContains(t, fmt.Sprintf("%+v", <-config.EventChannel()), "hunter2")
+				}
 				var out strings.Builder
 				everythingIn(reflect.ValueOf(err), map[uintptr]bool{}, &out)
 				assert.NotContains(t, out.String()+fmt.Sprintf("%+v %#v", err, err), "hunter2")

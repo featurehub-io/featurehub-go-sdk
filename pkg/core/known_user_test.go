@@ -105,6 +105,43 @@ func TestInitialisingAStoppedProvider(t *testing.T) {
 	}
 }
 
+// A provider with a client-evaluated key takes any user, and carries on in the same way whatever context it is given: while it
+// is connected, once its updates have stopped for good, and if its features came only after its first Init had given up.
+func TestInitialisingARunningClientEvaluatedProvider(t *testing.T) {
+	for name, late := range map[string]bool{"in time": false, "late": true} {
+		t.Run(name, func(t *testing.T) {
+			var sources []*planSource
+			config := NewConfig("http://isaan.example", clientEvaluatedKey, func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+				sources = append(sources, &planSource{repository: repository})
+				if !late {
+					repository.ProcessFeatures([]*models.FeatureState{pastry(1, "value")})
+				}
+				return sources[len(sources)-1], nil
+			})
+			config.WithWaitForData(50 * time.Millisecond)
+			t.Cleanup(config.Shutdown)
+			require.Equal(t, late, config.Init(openfeature.EvaluationContext{}) != nil)
+			if late {
+				sources[0].repository.ProcessFeatures([]*models.FeatureState{pastry(1, "value")})
+			}
+			initAgain := func() {
+				t.Helper()
+				for _, given := range []openfeature.EvaluationContext{{}, openfeature.NewEvaluationContext("ling", nil), openfeature.NewEvaluationContext("orm", nil)} {
+					require.NoError(t, config.Init(given))
+				}
+				require.Len(t, sources, 1)
+				assert.Zero(t, sources[0].requests())
+				assert.Equal(t, "value", readPastry(config, "free").Value)
+			}
+			initAgain()
+			reason := errors.NewStopReason(errors.ErrKeyRejected, "status 403")
+			sources[0].stop(reason)
+			config.ReportStopped(reason, "stop", nil)
+			initAgain()
+		})
+	}
+}
+
 // The first user key given to a running provider whose user isn't known yet says who the user is:
 func TestARunningProvidersUserCanComeFromInit(t *testing.T) {
 	config := newAnonymousProvider(t, true)

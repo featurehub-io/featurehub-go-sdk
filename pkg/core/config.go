@@ -74,7 +74,7 @@ type Config struct {
 	context           singleContext                       // the one active context, for a source that is sent it
 	user              atomic.Pointer[string]              // the one user's key ("" is anonymous), for a source that is sent the context (nil: not known yet)
 	initialised       bool                                // an Init has started, for a source that is sent the context: guarded by edgeMu
-	running           atomic.Bool                         // an Init has succeeded, or its features have arrived since, for a source that is sent the context
+	running           atomic.Bool                         // an Init has succeeded, or its features have arrived since
 	failed            atomic.Bool                         // the source rejected the provider before it had features: evaluations are PROVIDER_FATAL
 	stopMu            sync.Mutex                          // makes ending a connection and reporting that it stopped take turns; taken after edgeMu, never before
 	eventsMu          sync.Mutex                          // guards the fields below, and keeps events in order
