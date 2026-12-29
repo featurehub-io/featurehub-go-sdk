@@ -37,34 +37,32 @@ func TestAContextChangeForgetsTheETag(t *testing.T) {
 	seen(1)
 
 	provider.WithWaitForData(100 * time.Millisecond)
-	assert.Error(t, provider.init(t, "ling", map[string]any{"country": "au"}), "its request fails")
+	assert.Equal(t, "none", provider.colour(map[string]any{openfeature.TargetingKey: "ling", "country": "au"}), "its request fails")
 	seen(2)
 	time.Sleep(50 * time.Millisecond)
 	seen(2)
 
 	// back to the first context, whose features were the last fetched
-	require.NoError(t, provider.init(t, "ling", nz))
+	assert.Equal(t, "green", provider.colour(map[string]any{openfeature.TargetingKey: "ling", "country": "nz"}))
 	seen(3)
 	assert.Empty(t, recorder.seen()[2].ifNoneMatch)
-	assert.Equal(t, "green", provider.colour(map[string]any{openfeature.TargetingKey: "ling", "country": "nz"}))
 }
 
-// The failed context asked for again is requested again:
+// The failed context asked for again, by an Init after one that failed, is requested again:
 func TestAContextWhoseRequestFailedCanBeAskedForAgain(t *testing.T) {
 	server, _ := newServerProvider(t, serverFeatures(1))
 	recorder := &recordingServer{status: func(n int) int {
-		if n == 2 {
+		if n == 1 {
 			return http.StatusServiceUnavailable
 		}
 		return 0
 	}}
 	ts := recorder.start(t, NewHandler(server))
 	provider := newSnapshotProvider(t, core.SnapshotOptions{URL: ts.URL + "/features", SendContext: true}, false, 0)
-	require.NoError(t, provider.init(t, "ling", map[string]any{"country": "nz"}))
 	provider.WithWaitForData(time.Second)
 	assert.Error(t, provider.init(t, "ling", map[string]any{"country": "au"}))
 	require.NoError(t, provider.init(t, "ling", map[string]any{"country": "au"}))
-	assert.Len(t, recorder.seen(), 3)
+	assert.Len(t, recorder.seen(), 2)
 	assert.Equal(t, "blue", provider.colour(map[string]any{openfeature.TargetingKey: "ling", "country": "au"}))
 }
 

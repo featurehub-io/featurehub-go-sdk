@@ -100,7 +100,8 @@ went wrong, but not where.
 
 This doesn't cover what your own code, or Go's, writes. An `http.Client` you give the SDK (for snapshots or updates), and
 whatever you replace `http.DefaultTransport` with, see each request's whole URL, with the SDK key in it, and its headers,
-with the evaluation context: don't log them there. If a server sends more than its response should have, Go's `net/http`
+with the evaluation context. What they log, and what a stack trace or an error reporter can reach through them, is your
+responsibility: keep URLs and headers out of it. If a server sends more than its response should have, Go's `net/http`
 writes the extra text to the standard `log` package's logger, and it could repeat the URL.
 
 If `serverAddress` is empty, `client.New` reads it from the `FEATUREHUB_EDGE_URL` environment variable. If `sdkKey`
@@ -294,9 +295,12 @@ The first user key the provider is given (`targetingKey`), when it is registered
 other is refused with `INVALID_CONTEXT`, nothing is requested for it, and the provider goes on serving its own user. No user
 key at all is another user too, so if the user isn't in OpenFeature's global context, every read must give their key. A user
 who signs in or out is a different user: close this provider (`openfeature.Shutdown()`), then set the new context and register
-a new provider. Once the user is known, registering the same provider again after a failed `Init`, or after changing how it
-connects, needs their key too: with none in OpenFeature's global context, `Init` fails with `INVALID_CONTEXT` and requests
-nothing. Registering a provider that is running for another domain needs no key: it carries on as it is.
+a new provider. Once the user is known, registering the same provider again after a failed `Init` needs their key too: with
+none in OpenFeature's global context, `Init` fails with `INVALID_CONTEXT` and requests nothing.
+
+Registering a provider that is already running for another domain needs no key, and requests nothing: it carries on as it is,
+and if the user's attributes have changed, the next read with them fetches their features. The exception is after you change
+how it connects, when `Init` makes the new connection, with the user's context, and waits for its features.
 
 That user's own attributes may change (their plan, say). The first read with the changed context fetches its features
 and waits for them, for up to `WithWaitForData` (10 seconds if it isn't set). If they haven't arrived by then, the read

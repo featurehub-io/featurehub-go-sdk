@@ -65,12 +65,52 @@ func TestInitialisingARunningProviderBeforeTheUserIsKnown(t *testing.T) {
 
 // A provider whose Init failed is not running until its features have arrived:
 func TestAProviderIsRunningOnceItsLateFeaturesArrive(t *testing.T) {
-	config, source := newPlanProvider(t)
-	require.Error(t, config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"plan": "paid"})), "too late")
+	config := newAnonymousProvider(t, false)
+	source := config.currentEdgeClient().(*planSource)
+	require.Error(t, readPastry(config, "free").Error(), "too late")
 	assertInitRefused(t, config.Init(openfeature.EvaluationContext{}))
-	interfaces.ProcessFeaturesFor(source.repository, paidHeader, []*models.FeatureState{pastry(5, "paid value")})
+	interfaces.ProcessFeaturesFor(source.repository, "", []*models.FeatureState{pastry(5, "nobody's value")})
+	before := source.requests()
 	require.NoError(t, config.Init(openfeature.EvaluationContext{}))
-	assert.Equal(t, 2, source.requests())
+	assert.Equal(t, before, source.requests())
+}
+
+// With the user's own key and a changed plan it succeeds with no request: the next read with that plan makes it.
+func TestInitialisingARunningProviderWithAChangedPlan(t *testing.T) {
+	config, source := newPlanProvider(t)
+	require.NoError(t, config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"plan": "paid"})))
+	assert.Equal(t, []string{freeHeader}, source.asked)
+	assert.Equal(t, "free value", readPastry(config, "free").Value)
+	assert.ErrorContains(t, readPastry(config, "paid").Error(), string(openfeature.ProviderNotReadyCode))
+	assert.Equal(t, []string{freeHeader, paidHeader}, source.asked)
+}
+
+// A provider whose updates have stopped for good is still running, whatever stopped them:
+func TestInitialisingAStoppedProvider(t *testing.T) {
+	for _, why := range []error{errors.ErrServerRequestedStop, errors.ErrKeyRejected} {
+		t.Run(why.Error(), func(t *testing.T) {
+			config, source := newPlanProvider(t)
+			reason := errors.NewStopReason(why, "stopped")
+			source.stop(reason)
+			config.ReportStopped(reason, "stop", nil)
+			require.Equal(t, openfeature.ProviderStale, nextEvent(t, config).EventType)
+			for _, given := range []openfeature.EvaluationContext{{}, openfeature.NewEvaluationContext("ling", map[string]any{"plan": "free"})} {
+				require.NoError(t, config.Init(given))
+				assert.Equal(t, openfeature.ProviderStale, nextEvent(t, config).EventType)
+			}
+			assertInitRefused(t, config.Init(openfeature.NewEvaluationContext("orm", nil)))
+			assert.Equal(t, 1, source.requests())
+			assert.Equal(t, "free value", readPastry(config, "free").Value)
+		})
+	}
+}
+
+// The first user key given to a running provider whose user isn't known yet says who the user is:
+func TestARunningProvidersUserCanComeFromInit(t *testing.T) {
+	config := newAnonymousProvider(t, true)
+	require.NoError(t, config.Init(openfeature.NewEvaluationContext("ling", nil)))
+	assertInitRefused(t, config.Init(openfeature.NewEvaluationContext("orm", nil)))
+	assert.Equal(t, 1, config.currentEdgeClient().(*planSource).requests())
 }
 
 // The protocol's user-known-before-initialisation. In Go the provider is its configuration, so the user can only be known
@@ -115,6 +155,36 @@ func TestAUserKnownBeforeTheFirstInit(t *testing.T) {
 		assert.Equal(t, "none", result.Value)
 		assert.ErrorContains(t, result.Error(), string(openfeature.ProviderNotReadyCode))
 	})
+}
+
+// The known user can be anonymous: attributes given with no user key are then their new ones, and only a context with none
+// leaves the one already built.
+func TestAnAnonymousUserKnownBeforeTheFirstInit(t *testing.T) {
+	plan := func(name string) openfeature.FlattenedContext { return openfeature.FlattenedContext{"plan": name} }
+	for name, test := range map[string]struct {
+		given map[string]any
+		asked string
+	}{"another plan": {map[string]any{"plan": "paid"}, "paid"}, "no attributes": {nil, "free"}} {
+		t.Run(name, func(t *testing.T) {
+			var asked []string
+			config := NewConfig("http://isaan.example", serverEvaluatedKey, func(config *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+				header := config.context.activeHeader()
+				asked = append(asked, header)
+				interfaces.ProcessFeaturesFor(repository, header, []*models.FeatureState{pastry(1, header)})
+				return &planSource{repository: repository}, nil
+			}).ActiveRest(time.Hour)
+			config.WithWaitForData(50 * time.Millisecond)
+			t.Cleanup(config.Shutdown)
+			repository := NewClientFeatureHubRepository(config.Logger)
+			repository.ProcessFeaturesForContext("plan=free", []*models.FeatureState{pastry(5, "plan=free")})
+			require.NoError(t, config.SetRepository(repository))
+			require.NoError(t, config.StringEvaluation(t.Context(), "pastry", "none", plan("free")).Error())
+
+			require.NoError(t, config.Init(openfeature.NewTargetlessEvaluationContext(test.given)))
+			assert.Equal(t, []string{"plan=" + test.asked}, asked)
+			assert.Equal(t, "plan="+test.asked, config.StringEvaluation(t.Context(), "pastry", "none", plan(test.asked)).Value)
+		})
+	}
 }
 
 // Features a supplied repository holds for another context than Init's are not added to by single updates for Init's:

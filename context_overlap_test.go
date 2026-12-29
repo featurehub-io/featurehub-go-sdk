@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -87,6 +88,16 @@ var contextModes = map[string]func(url string) *core.Config{
 	},
 }
 
+// reconnect closes the provider's connection, so its next Init makes a new one, and waits for its context's features. (While
+// it has a connection, Init changes nothing.)
+func reconnect(config *core.Config) {
+	if config.EdgeType() == models.EdgePassiveRest {
+		config.PassiveRest(config.Timeout())
+	} else {
+		config.ActiveRest(config.Timeout())
+	}
+}
+
 // The modes take turns, as closing an httptest server also closes the idle connections of the default transport, which can
 // fail another test's request.
 func forContextModes(t *testing.T, test func(t *testing.T, newConfig func(url string) *core.Config)) {
@@ -102,7 +113,7 @@ func forContextModes(t *testing.T, test func(t *testing.T, newConfig func(url st
 	}
 }
 
-// While an Init with another context waits for its features, and for good if they can't be fetched, a read for
+// While an Init that makes a new connection, with another context, waits for its features, and for good if they can't be fetched, a read for
 // that context is never given the last one's value (the protocol's single_context).
 func TestInitWithAnotherContextNeverServesTheLastOnesValues(t *testing.T) {
 	for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
@@ -120,7 +131,9 @@ func TestInitWithAnotherContextNeverServesTheLastOnesValues(t *testing.T) {
 				require.NoError(t, config.Init(openfeature.EvaluationContext{}))
 				require.Equal(t, dessertOf("free"), dessert(config, t, "free").Value)
 
+				reconnect(config)
 				result := inBackground(func() error { return config.Init(onPlan("paid")) })
+				require.Eventually(t, func() bool { return server.counts()["paid"] == 1 }, promptly, time.Millisecond)
 				for range 20 {
 					value := dessert(config, t, "paid")
 					if status == http.StatusOK {
@@ -153,6 +166,7 @@ func TestContextsAskedForTogetherMakeOneRequestEach(t *testing.T) {
 		},
 		"start and read": func(t *testing.T, config *core.Config) []func() {
 			require.NoError(t, config.Init(onPlan("trial")))
+			reconnect(config)
 			return []func(){
 				func() { assert.NoError(t, config.Init(onPlan("free"))) },
 				func() { dessert(config, t, "paid") },
@@ -229,7 +243,6 @@ func TestContextChangesInQuickSuccessionShareARequest(t *testing.T) {
 		})
 		config := newConfig(server.URL)
 		config.WithWaitForData(5 * time.Second)
-		require.NoError(t, config.Init(onPlan("trial")))
 		var inits sync.WaitGroup
 		inits.Go(func() { _ = config.Init(onPlan("free")) })
 		require.Eventually(t, func() bool { return server.counts()["free"] == 1 }, promptly, time.Millisecond)
@@ -243,6 +256,6 @@ func TestContextChangesInQuickSuccessionShareARequest(t *testing.T) {
 		for _, count := range server.counts() {
 			total += count
 		}
-		assert.Equal(t, 3, total, "trial's, free's, and the last one's: %v", server.counts())
+		assert.Equal(t, 2, total, "free's, and the last one's: %v", server.counts())
 	})
 }

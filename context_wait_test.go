@@ -17,7 +17,7 @@ import (
 
 // The Go SDK is only used through its provider, so the protocol's single_context.used_directly (its
 // direct-context-change-limit and direct-context-change-overtaken checks) doesn't apply as written. These check the
-// same of what changes the context here: another Init, and a read with another context.
+// same of what changes the context here: an Init that makes a new connection (or overtakes another), and a read.
 
 // finishes is the result of a call that must end within a time:
 func finishes(t *testing.T, within time.Duration, result <-chan error) error {
@@ -38,6 +38,7 @@ func TestTheWaitForAChangedContextIsLimited(t *testing.T) {
 		return config.StringEvaluation(ctx, "dessert", "none", openfeature.FlattenedContext{openfeature.TargetingKey: "ling", "plan": "paid"}).Error()
 	}
 	initAgain := func(ctx context.Context, config *core.Config) error {
+		reconnect(config)
 		return config.InitWithContext(ctx, onPlan("paid"))
 	}
 
@@ -102,7 +103,7 @@ func TestFeaturesThatArriveAfterTheWaitAreUsed(t *testing.T) {
 		config := newConfig(server.URL).ActiveRest(outageInterval)
 		config.WithWaitForData(300 * time.Millisecond)
 		require.NoError(t, config.Init(onPlan("free")))
-		require.Error(t, config.Init(onPlan("paid")))
+		require.Error(t, dessert(config, t, "paid").Error())
 		up.Store(true)
 		require.Eventually(t, func() bool { return server.counts()["paid"] >= 2 }, 2*outageInterval, 20*time.Millisecond)
 		value := dessert(config, t, "paid")
@@ -131,8 +132,6 @@ func TestAnOvertakenInitWaitsForTheNewestContext(t *testing.T) {
 					return http.StatusOK
 				})
 				config := newConfig(server.URL) // (no limit: a call left hanging would never finish)
-				require.NoError(t, config.Init(onPlan("trial")))
-
 				first := inBackground(func() error { return config.Init(onPlan("free")) })
 				require.Eventually(t, func() bool { return server.counts()["free"] == 1 }, promptly, time.Millisecond)
 				if status != http.StatusOK {
@@ -174,7 +173,10 @@ func TestAnOvertakenInitWaitsForTheNewestContext(t *testing.T) {
 func TestPassivePollingAsksAgainWhileItIsWaitedFor(t *testing.T) {
 	for name, change := range map[string]func(*core.Config) error{
 		"read": func(config *core.Config) error { return dessert(config, t, "paid").Error() },
-		"init": func(config *core.Config) error { return config.Init(onPlan("paid")) },
+		"init": func(config *core.Config) error {
+			reconnect(config)
+			return config.Init(onPlan("paid"))
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			forContextModes(t, func(t *testing.T, newConfig func(url string) *core.Config) {

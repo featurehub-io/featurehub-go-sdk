@@ -72,6 +72,7 @@ func TestAContextWhoseFeaturesAreLateForInitIsAnnounced(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			config, source := newPlanProvider(t)
+			config.ActiveRest(time.Hour) // closes the connection, so Init makes another
 			require.Error(t, wait(config))
 			interfaces.ProcessFeaturesFor(source.repository, paidHeader, []*models.FeatureState{pastry(5, "paid value")})
 			assert.Equal(t, openfeature.ProviderReady, nextEvent(t, config).EventType)

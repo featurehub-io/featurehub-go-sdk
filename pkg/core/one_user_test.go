@@ -58,16 +58,16 @@ func TestAnotherUsersInitIsRefused(t *testing.T) {
 	assert.Equal(t, "free value", readPastry(config, "free").Value)
 }
 
-// The protocol's another-user-after-restart: once the user is known, initialising again with no user key (OpenFeature's
-// global context often has none) is another user's: it fails and requests nothing, if its connection has been closed or its last
-// initialisation failed. (One that is running carries on: see known_user_test.go.) The user's own key is then accepted.
-func TestInitialisingAgainWithNoUserKey(t *testing.T) {
+// A provider whose connection alone was closed is still running (the protocol's already_running), so initialising it again
+// with no user key (OpenFeature's global context often has none) succeeds. Only Init makes a new connection in Go, so it makes
+// one, whose request has the user's own context. Another user is still refused, with no connection made.
+func TestInitialisingAgainAfterTheConnectionWasClosed(t *testing.T) {
 	closed := map[string]func(*Config){
 		"closed, active rest":  func(c *Config) { c.ActiveRest(time.Hour) },
 		"closed, passive rest": func(c *Config) { c.PassiveRest(time.Hour) },
 	}
 	for name, closing := range closed {
-		for attributes, given := range map[string]map[string]any{"empty": nil, "a plan": {"plan": "free"}} {
+		for attributes, given := range map[string]map[string]any{"empty": nil, "a plan": {"plan": "paid"}} {
 			t.Run(name+", "+attributes, func(t *testing.T) {
 				var sources []*planSource
 				config := NewConfig("http://isaan.example", serverEvaluatedKey, func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
@@ -77,28 +77,27 @@ func TestInitialisingAgainWithNoUserKey(t *testing.T) {
 				}).ActiveRest(time.Hour)
 				config.WithWaitForData(100 * time.Millisecond)
 				t.Cleanup(config.Shutdown)
-				ling := openfeature.NewEvaluationContext("ling", map[string]any{"plan": "free"})
-				require.NoError(t, config.Init(ling))
+				require.NoError(t, config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"plan": "free"})))
 				require.Equal(t, "free value", readPastry(config, "free").Value)
 				closing(config)
 
-				err := config.Init(openfeature.NewTargetlessEvaluationContext(given))
-				assertInitRefused(t, err)
 				assertInitRefused(t, config.Init(openfeature.NewEvaluationContext("orm", given)))
 				require.Len(t, sources, 1, "no connection is made")
-				assert.Equal(t, []string{freeHeader}, sources[0].asked)
-				assert.Equal(t, freeHeader, config.context.activeHeader())
 				assert.Equal(t, "free value", readPastry(config, "free").Value, "the features held are unchanged")
 
-				require.NoError(t, config.Init(ling))
-				assert.Equal(t, freeHeader, sources[len(sources)-1].asked[len(sources[len(sources)-1].asked)-1])
+				require.NoError(t, config.Init(openfeature.NewTargetlessEvaluationContext(given)))
+				require.Len(t, sources, 2)
+				assert.Equal(t, []string{freeHeader}, sources[1].asked)
+				assert.Equal(t, freeHeader, config.context.activeHeader())
 				assert.Equal(t, "free value", readPastry(config, "free").Value)
+				assertRefused(t, config.StringEvaluation(t.Context(), "pastry", "none", openfeature.FlattenedContext{}).Error())
 			})
 		}
 	}
 }
 
-// ... and after an initialisation that failed, though only a resolution had said who the user is:
+// Once the user is known, initialising again with no user key after an initialisation that failed is another user's (the
+// protocol's another-user-after-restart), though only a resolution had said who the user is:
 func TestInitialisingAgainWithNoUserKeyAfterAFailedInit(t *testing.T) {
 	config := newAnonymousProvider(t, false)
 	source := config.currentEdgeClient().(*planSource)

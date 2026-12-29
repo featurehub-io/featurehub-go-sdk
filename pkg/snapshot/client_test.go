@@ -172,14 +172,10 @@ func TestSnapshotSendsTheContextAndFollowsAContextChange(t *testing.T) {
 	assert.NotEmpty(t, seen[1].ifNoneMatch)
 
 	// a new context is fetched straight away, without the old URL's ETag
-	require.NoError(t, provider.init(t, "ling", map[string]any{"country": "au"}))
-	require.Eventually(t, func() bool { return len(recorder.seen()) == 3 }, 2*time.Second, 10*time.Millisecond)
+	assert.Equal(t, "blue", provider.colour(map[string]any{openfeature.TargetingKey: "ling", "country": "au"}))
+	require.Len(t, recorder.seen(), 3)
 	assert.Empty(t, recorder.seen()[2].ifNoneMatch, "the first request for a new context carries no If-None-Match")
 	assert.Contains(t, recorder.seen()[2].url, "country=au")
-	assert.Eventually(t, func() bool {
-		inAU := openfeature.FlattenedContext{openfeature.TargetingKey: "ling", "country": "au"}
-		return provider.StringEvaluation(context.Background(), "colour", "none", inAU).Value == "blue"
-	}, 2*time.Second, 10*time.Millisecond)
 }
 
 func TestSnapshotDiscardsAResponseForAnOldContext(t *testing.T) {
@@ -188,16 +184,15 @@ func TestSnapshotDiscardsAResponseForAnOldContext(t *testing.T) {
 	ts := recorder.start(t, NewHandler(server))
 	provider := newSnapshotProvider(t, core.SnapshotOptions{URL: ts.URL + "/features", SendContext: true}, true, time.Hour)
 
+	// a slow request for nz, and while it waits, an Init that overtakes it changes the context to au
+	overtaken := make(chan error, 1)
+	go func() { overtaken <- provider.init(t, "ling", map[string]any{"country": "nz", "slow": "yes"}) }()
+	require.Eventually(t, func() bool { return len(recorder.seen()) == 1 }, 2*time.Second, time.Millisecond)
 	require.NoError(t, provider.init(t, "ling", map[string]any{"country": "au"}))
+	require.NoError(t, <-overtaken)
+	require.Len(t, recorder.seen(), 2)
+	time.Sleep(100 * time.Millisecond)
 	lingAU := map[string]any{openfeature.TargetingKey: "ling", "country": "au"}
-	assert.Equal(t, "blue", provider.colour(lingAU))
-
-	// a slow request for nz, and while it waits, the context goes back to au
-	require.NoError(t, provider.init(t, "ling", map[string]any{"country": "nz", "slow": "yes"}))
-	time.Sleep(100 * time.Millisecond)
-	require.NoError(t, provider.init(t, "ling", map[string]any{"country": "au"}))
-	require.Eventually(t, func() bool { return len(recorder.seen()) == 3 }, 2*time.Second, 10*time.Millisecond)
-	time.Sleep(100 * time.Millisecond)
 
 	assert.Equal(t, "blue", provider.colour(lingAU), "nz's features arrived after the context changed, so were not loaded")
 }

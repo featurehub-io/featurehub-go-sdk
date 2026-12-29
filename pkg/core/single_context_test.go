@@ -79,6 +79,7 @@ func newContextProvider(t *testing.T, delay func(header string) time.Duration) (
 	source := &contextSource{delay: delay}
 	config := NewConfig("http://isaan.example", serverEvaluatedKey, func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
 		source.repository = repository
+		source.stopped.Store(false) // (it is used again for a new connection)
 		return source, nil
 	}).ActiveRest(0)
 	require.NoError(t, config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"country": "thailand"})))
@@ -178,7 +179,7 @@ func TestFeaturesOfNoKnownContextServeTheActiveOne(t *testing.T) {
 	assert.Equal(t, []string{"userkey=ling", laosHeader}, mockClient.contextChangeArgs, "the change is still sent")
 }
 
-// A second Init with another context waits for that context's features (the protocol's providers.initialisation):
+// An Init that makes a new connection, with another context, waits for that context's features (the protocol's providers.initialisation):
 func TestInitWithANewContextWaitsForItsFeatures(t *testing.T) {
 	config, source := newContextProvider(t, func(header string) time.Duration {
 		if header == laosHeader {
@@ -186,6 +187,7 @@ func TestInitWithANewContextWaitsForItsFeatures(t *testing.T) {
 		}
 		return 0
 	})
+	config.ActiveRest(time.Hour) // closes the connection
 
 	require.NoError(t, config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"country": "laos"})))
 
@@ -203,6 +205,7 @@ func TestInitWithANewContextThatIsLateIsAGeneralError(t *testing.T) {
 		return 0
 	})
 	config.WithWaitForData(100 * time.Millisecond)
+	config.ActiveRest(time.Hour) // closes the connection
 
 	err := config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"country": "laos"}))
 

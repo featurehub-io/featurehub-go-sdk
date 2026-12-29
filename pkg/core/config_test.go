@@ -302,12 +302,14 @@ func TestInitHeaderHasEveryAttribute(t *testing.T) {
 	}).GenerateHeader(), mockClient.contextChangeArgs[0])
 }
 
-func TestInitCalledTwiceSendsEachContext(t *testing.T) {
+// A second Init, after one that failed (its features haven't arrived), sends its context through the client there is:
+func TestInitCalledAgainAfterAFailureSendsEachContext(t *testing.T) {
 	mockClient := &mockEdgeClient{}
-	config := NewConfig("http://fh.example.com", "default/env/key", newReadyMockEdgeProvider(mockClient)).ActiveRest(0)
+	config := NewConfig("http://fh.example.com", "default/env/key", newMockEdgeProvider(mockClient)).ActiveRest(0)
+	config.WithWaitForData(20 * time.Millisecond)
 
-	require.NoError(t, config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"plan": "free"})))
-	require.NoError(t, config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"plan": "paid"})))
+	require.Error(t, config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"plan": "free"})))
+	require.Error(t, config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"plan": "paid"})))
 
 	assert.Equal(t, 1, mockClient.connectCalls)
 	assert.Equal(t, []string{freeHeader, paidHeader}, mockClient.contextChangeArgs)
@@ -467,12 +469,13 @@ func TestInitWithStoppedEdgeClientIsFatal(t *testing.T) {
 	providerCalls := 0
 	config := NewConfig("http://localhost", "default/env/key", func(c *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
 		providerCalls++
-		return newReadyMockEdgeProvider(mockClient)(c, repository)
+		return mockClient, nil
 	}).ActiveRest(0)
+	config.WithWaitForData(20 * time.Millisecond)
 
-	require.NoError(t, config.Init(openfeature.EvaluationContext{}))
+	require.Error(t, config.Init(openfeature.EvaluationContext{}))
 
-	// e.g. the server sent edge.stale
+	// e.g. the server rejected the SDK key, after Init had given up waiting for the features
 	mockClient.stopped = true
 
 	err := config.Init(openfeature.EvaluationContext{})
@@ -584,7 +587,8 @@ func TestFatalErrorReportedWhileTheClientIsMade(t *testing.T) {
 	assert.Equal(t, openfeature.ProviderFatalCode, event.ErrorCode)
 }
 
-func TestConcurrentInitsAllSendTheirContext(t *testing.T) {
+// Inits at the same moment make one connection. (Those that find the provider running change nothing.)
+func TestConcurrentInitsConnectOnce(t *testing.T) {
 	mockClient := &mockEdgeClient{}
 	config := NewConfig("http://localhost", "default/env/key", newReadyMockEdgeProvider(mockClient)).ActiveRest(0)
 
@@ -606,7 +610,7 @@ func TestConcurrentInitsAllSendTheirContext(t *testing.T) {
 	assert.Equal(t, 1, mockClient.connectCalls)
 	config.edgeMu.Lock()
 	defer config.edgeMu.Unlock()
-	assert.Len(t, mockClient.contextChangeArgs, 20)
+	assert.NotEmpty(t, mockClient.contextChangeArgs)
 }
 
 // --- One repository per config ---

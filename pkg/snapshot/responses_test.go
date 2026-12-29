@@ -26,7 +26,7 @@ func TestARejectionOfAnOldContextIsIgnored(t *testing.T) {
 			server, _ := newServerProvider(t, serverFeatures(1))
 			arrived, release := make(chan struct{}), make(chan struct{})
 			recorder := &recordingServer{status: func(n int) int {
-				if n != 2 {
+				if n != 1 {
 					return 0
 				}
 				close(arrived)
@@ -36,8 +36,6 @@ func TestARejectionOfAnOldContextIsIgnored(t *testing.T) {
 			ts := recorder.start(t, NewHandler(server))
 			provider := newSnapshotProvider(t, core.SnapshotOptions{URL: ts.URL + "/features", SendContext: true}, false, time.Hour)
 			provider.WithWaitForData(3 * time.Second)
-			require.NoError(t, provider.init(t, "ling", map[string]any{"country": "th"}))
-
 			results := make(chan error, 3)
 			go func() { results <- provider.init(t, "ling", map[string]any{"country": "nz"}) }()
 			<-arrived
@@ -55,8 +53,8 @@ func TestARejectionOfAnOldContextIsIgnored(t *testing.T) {
 			}
 			assert.False(t, provider.edge().Stopped())
 			seen := recorder.seen()
-			require.Len(t, seen, 3)
-			assert.Contains(t, seen[2].url, "country="+countries[len(countries)-1])
+			require.Len(t, seen, 2)
+			assert.Contains(t, seen[1].url, "country="+countries[len(countries)-1])
 		})
 	}
 }

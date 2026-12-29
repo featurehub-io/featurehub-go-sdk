@@ -74,7 +74,7 @@ type Config struct {
 	context           singleContext                       // the one active context, for a source that is sent it
 	user              atomic.Pointer[string]              // the one user's key ("" is anonymous), for a source that is sent the context (nil: not known yet)
 	initialised       bool                                // an Init has started, for a source that is sent the context: guarded by edgeMu
-	running           atomic.Bool                         // the last Init succeeded, or its features have arrived since, and the connection has not been closed
+	running           atomic.Bool                         // an Init has succeeded, or its features have arrived since, for a source that is sent the context
 	failed            atomic.Bool                         // the source rejected the provider before it had features: evaluations are PROVIDER_FATAL
 	stopMu            sync.Mutex                          // makes ending a connection and reporting that it stopped take turns; taken after edgeMu, never before
 	eventsMu          sync.Mutex                          // guards the fields below, and keeps events in order
@@ -301,7 +301,6 @@ func (c *Config) passiveEdgeClient() interfaces.EdgeClient {
 
 // closeEdge closes and discards the edge client. edgeMu must be held:
 func (c *Config) closeEdge() {
-	c.running.Store(false)
 	if c.client != nil {
 		c.client.Close()
 		c.client = nil
@@ -442,11 +441,13 @@ func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, error)
 	}
 	if sent != nil {
 		// a context with no user key is nobody's while the user isn't known (it doesn't say who the user is), and another
-		// user's once one with a key is, even after the connection was closed or an earlier Init failed (the protocol's
+		// user's once one with a key is, if the provider isn't running as its earlier Init failed (the protocol's
 		// one_user_enforced.afterwards.no_user_key)
-		if user := c.user.Load(); sent.user == "" && user != nil && !c.initialised {
+		if user := c.user.Load(); sent.user == "" && user != nil && *user != "" && (!c.initialised || c.running.Load()) {
 			// before the first Init the user is known if a flag has been read for them (from a repository the application
-			// supplied): the provider is theirs from the start, with that context (known_before_initialisation)
+			// supplied): the provider is theirs from the start, with that context (known_before_initialisation). One that is
+			// running, and whose connection was closed, still is too (already_running). (An anonymous user has no key either,
+			// so a context without one is theirs, and is used.)
 			sent = &sentContext{header: c.context.activeHeader(), attributes: c.ContextAttributes(), user: *user}
 		}
 		if (sent.user != "" || c.user.Load() != nil) && !c.isUser(sent.user) {
@@ -492,8 +493,9 @@ func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, error)
 	return client, nil
 }
 
-// runningClient is the edge client if the provider is running: its last Init succeeded, or the features it gave up waiting
-// for have arrived, and the connection has not been closed since. Otherwise it is nil.
+// runningClient is the edge client if the provider is running: an Init has succeeded, or the features it gave up waiting for
+// have arrived. It is until it is shut down, even once its updates have stopped for good. If it isn't running, or its
+// connection has been closed and Init is to make another, this is nil.
 func (c *Config) runningClient() interfaces.EdgeClient {
 	c.edgeMu.Lock()
 	defer c.edgeMu.Unlock()

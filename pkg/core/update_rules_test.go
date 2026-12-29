@@ -71,6 +71,7 @@ func newPlanProvider(t *testing.T, features ...*models.FeatureState) (*Config, *
 	source := &planSource{}
 	config := NewConfig("http://isaan.example", serverEvaluatedKey, func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
 		source.repository = repository
+		source.stop(nil) // (it is used again for a new connection)
 		interfaces.ProcessFeaturesFor(repository, freeHeader, features)
 		return source, nil
 	}).ActiveRest(time.Hour)
