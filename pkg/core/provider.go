@@ -54,7 +54,8 @@ func (c *Config) Init(evaluationContext openfeature.EvaluationContext) error {
 // provider's one active context: an evaluation with other attributes for the same user changes it, and
 // waits for that context's features (see resolve). A context with another user key is refused, with an INVALID_CONTEXT
 // error, and the provider goes on serving its user. One with no user key doesn't say who the user is: the first
-// evaluation does.
+// evaluation does. Once the user is known, it is refused as another user's is, also when Init is called again after it
+// failed, or after Streaming, ActiveRest or PassiveRest closed the connection (only Init makes a new one: reads don't).
 //
 // It fails with a PROVIDER_FATAL error if FeatureHub stops the connection for good (e.g. the SDK key is rejected)
 // or the config is invalid or shut down (a new provider is then needed). If the features just have not arrived in time,

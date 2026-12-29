@@ -16,6 +16,16 @@ import (
 // What an edge client brings once it has been replaced is ignored, however late it comes: it may have decided to apply it
 // just before it was closed.
 func TestLateFeaturesFromAReplacedConnectionAreIgnored(t *testing.T) {
+	for name, replace := range map[string]func(*Config){ // every way to replace one
+		"active rest":  func(c *Config) { c.ActiveRest(2 * time.Hour) },
+		"passive rest": func(c *Config) { c.PassiveRest(time.Hour) },
+		"streaming":    func(c *Config) { c.Streaming() },
+	} {
+		t.Run(name, func(t *testing.T) { testLateFeaturesAreIgnored(t, replace) })
+	}
+}
+
+func testLateFeaturesAreIgnored(t *testing.T, replace func(*Config)) {
 	var sources []*planSource
 	config := NewConfig("http://isaan.example", clientEvaluatedKey, func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
 		source := &planSource{repository: repository}
@@ -30,7 +40,7 @@ func TestLateFeaturesFromAReplacedConnectionAreIgnored(t *testing.T) {
 	receiver := interfaces.ReceiverFor(old, "")
 	assert.True(t, receiver.Current())
 
-	config.ActiveRest(2 * time.Hour)
+	replace(config)
 	require.NoError(t, config.Init(openfeature.EvaluationContext{}))
 	require.Len(t, sources, 2)
 	drainEvents(config)
@@ -167,7 +177,9 @@ func TestAReadCarriesOnWaitingForTheNewConnection(t *testing.T) {
 	require.Eventually(t, func() bool { return config.context.activeHeader() == paidHeader }, time.Second, time.Millisecond)
 	config.ActiveRest(2 * time.Hour)
 	started := make(chan error, 1)
-	go func() { started <- config.Init(openfeature.EvaluationContext{}) }()
+	go func() {
+		started <- config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"plan": "paid"}))
+	}()
 	require.Eventually(t, func() bool { return config.currentEdgeClient() != nil }, time.Second, time.Microsecond)
 	assert.Equal(t, []string{paidHeader}, sources[1].asked)
 	time.Sleep(3 * stopCheckInterval)

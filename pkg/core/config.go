@@ -428,16 +428,15 @@ func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, error)
 		return nil, errors.NewErrConfigClosed()
 	}
 	if sent != nil {
-		// a context with no user key is nobody's: it doesn't say who the user is, nor replace the context of one who is
-		// known (when the provider is registered again, for another domain, with a global context that names no user)
-		if user := c.user.Load(); sent.user == "" && user != nil && *user != "" {
-			sent = &sentContext{header: c.context.activeHeader(), attributes: c.ContextAttributes(), user: *user}
-		} else if sent.header == "" {
-			// nor does one with nothing in it replace an anonymous user's (when the connection has been replaced, say)
-			sent = &sentContext{header: c.context.activeHeader(), attributes: c.ContextAttributes()}
-		}
-		if sent.user != "" && !c.isUser(sent.user) {
+		// a context with no user key is nobody's while the user isn't known (it doesn't say who the user is), and another
+		// user's once one with a key is, even after the connection was closed or an earlier Init failed (the protocol's
+		// one_user_enforced.afterwards.no_user_key)
+		if (sent.user != "" || c.user.Load() != nil) && !c.isUser(sent.user) {
 			return nil, errors.ErrAnotherUser
+		}
+		if sent.header == "" {
+			// one with nothing in it doesn't replace an anonymous user's (when the connection has been replaced, say)
+			sent = &sentContext{header: c.context.activeHeader(), attributes: c.ContextAttributes()}
 		}
 		c.setActiveContext(sent)
 	}

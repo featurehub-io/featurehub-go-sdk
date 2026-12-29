@@ -140,6 +140,10 @@ arrived by then, it fails (the provider is in OpenFeature's `ERROR` state), but 
 `WithWaitForData`, `SetProviderAndWait` waits for as long as the server is down. `SetProvider` (without waiting)
 initialises the provider in the background. A provider that has been shut down cannot be used again: create a new one.
 
+Calling `Streaming()`, `ActiveRest()` or `PassiveRest()` on a provider that is already connected closes its connection. Only
+`Init` makes the new one, so call it (or register the provider again); reading a flag doesn't. Until then reads are answered
+from the features already held.
+
 ### Requesting Features
 
 Read features through the OpenFeature client, with an evaluation context for the user:
@@ -285,7 +289,9 @@ The first user key the provider is given (`targetingKey`), when it is registered
 other is refused with `INVALID_CONTEXT`, nothing is requested for it, and the provider goes on serving its own user. No user
 key at all is another user too, so if the user isn't in OpenFeature's global context, every read must give their key. A user
 who signs in or out is a different user: close this provider (`openfeature.Shutdown()`), then set the new context and register
-a new provider.
+a new provider. Once the user is known, registering the same provider again (for another domain, after a failed `Init`, or
+after changing how it connects) needs their key too: with none in OpenFeature's global context, `Init` fails with
+`INVALID_CONTEXT` and requests nothing.
 
 That user's own attributes may change (their plan, say). The first read with the changed context fetches its features
 and waits for them, for up to `WithWaitForData` (10 seconds if it isn't set). If they haven't arrived by then, the read

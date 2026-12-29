@@ -58,13 +58,82 @@ func TestAnotherUsersInitIsRefused(t *testing.T) {
 	assert.Equal(t, "free value", readPastry(config, "free").Value)
 }
 
-// Registering the provider again (for another domain, say) with a global context that names no user is nobody's: the
-// provider goes on serving its user.
-func TestAnotherInitWithNoUserKeepsTheUser(t *testing.T) {
-	config, source := newPlanProvider(t)
-	require.NoError(t, config.Init(openfeature.EvaluationContext{}))
-	assert.Equal(t, []string{freeHeader, freeHeader}, source.asked, "the same context, which an edge client doesn't ask for again")
+// The protocol's another-user-after-restart: once the user is known, initialising again with no user key (OpenFeature's
+// global context often has none) is another user's: it fails and requests nothing, whether the provider is connected, its
+// connection has been closed, or its last initialisation failed. The user's own key is then accepted.
+func TestInitialisingAgainWithNoUserKey(t *testing.T) {
+	closed := map[string]func(*Config){
+		"connected":            func(*Config) {},
+		"closed, active rest":  func(c *Config) { c.ActiveRest(time.Hour) },
+		"closed, passive rest": func(c *Config) { c.PassiveRest(time.Hour) },
+	}
+	for name, closing := range closed {
+		for attributes, given := range map[string]map[string]any{"empty": nil, "a plan": {"plan": "free"}} {
+			t.Run(name+", "+attributes, func(t *testing.T) {
+				var sources []*planSource
+				config := NewConfig("http://isaan.example", serverEvaluatedKey, func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+					sources = append(sources, &planSource{repository: repository})
+					interfaces.ProcessFeaturesFor(repository, freeHeader, []*models.FeatureState{pastry(1, "free value")})
+					return sources[len(sources)-1], nil
+				}).ActiveRest(time.Hour)
+				config.WithWaitForData(100 * time.Millisecond)
+				t.Cleanup(config.Shutdown)
+				ling := openfeature.NewEvaluationContext("ling", map[string]any{"plan": "free"})
+				require.NoError(t, config.Init(ling))
+				require.Equal(t, "free value", readPastry(config, "free").Value)
+				closing(config)
+
+				err := config.Init(openfeature.NewTargetlessEvaluationContext(given))
+				assertInitRefused(t, err)
+				assertInitRefused(t, config.Init(openfeature.NewEvaluationContext("orm", given)))
+				require.Len(t, sources, 1, "no connection is made")
+				assert.Equal(t, []string{freeHeader}, sources[0].asked)
+				assert.Equal(t, freeHeader, config.context.activeHeader())
+				assert.Equal(t, "free value", readPastry(config, "free").Value, "the features held are unchanged")
+
+				require.NoError(t, config.Init(ling))
+				assert.Equal(t, freeHeader, sources[len(sources)-1].asked[len(sources[len(sources)-1].asked)-1])
+				assert.Equal(t, "free value", readPastry(config, "free").Value)
+			})
+		}
+	}
+}
+
+// ... and after an initialisation that failed, though only a resolution had said who the user is:
+func TestInitialisingAgainWithNoUserKeyAfterAFailedInit(t *testing.T) {
+	config := newAnonymousProvider(t, false)
+	source := config.currentEdgeClient().(*planSource)
+	require.ErrorContains(t, readPastry(config, "free").Error(), string(openfeature.ProviderNotReadyCode))
+	before := source.requests()
+	assertInitRefused(t, config.Init(openfeature.EvaluationContext{}))
+	assert.Equal(t, before, source.requests())
+
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		interfaces.ProcessFeaturesFor(source.repository, freeHeader, []*models.FeatureState{pastry(1, "free value")})
+	}()
+	require.NoError(t, config.Init(openfeature.NewEvaluationContext("ling", map[string]any{"plan": "free"})))
 	assert.Equal(t, "free value", readPastry(config, "free").Value)
+}
+
+// If nobody was known yet, it is initialised as the first time, and the next resolution says who the user is:
+func TestInitialisingAgainBeforeTheUserIsKnown(t *testing.T) {
+	config := newAnonymousProvider(t, true)
+	config.PassiveRest(time.Hour)
+	require.NoError(t, config.Init(openfeature.EvaluationContext{}))
+	_ = readPastry(config, "free")
+	assertRefused(t, config.StringEvaluation(t.Context(), "pastry", "none", openfeature.FlattenedContext{openfeature.TargetingKey: "orm"}).Error())
+	assertInitRefused(t, config.Init(openfeature.EvaluationContext{}))
+}
+
+func assertInitRefused(t *testing.T, err error) {
+	t.Helper()
+	var initErr *openfeature.ProviderInitError
+	if assert.ErrorAs(t, err, &initErr) {
+		assert.Equal(t, openfeature.InvalidContextCode, initErr.ErrorCode)
+		assert.ErrorIs(t, err, errors.ErrAnotherUser)
+		assert.NotContains(t, err.Error(), "ling")
+	}
 }
 
 func newAnonymousProvider(t *testing.T, ready bool) *Config {

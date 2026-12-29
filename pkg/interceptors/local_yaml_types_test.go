@@ -2,6 +2,7 @@ package interceptors
 
 import (
 	"bytes"
+	"log"
 	"os"
 	"path/filepath"
 	"testing"
@@ -50,6 +51,25 @@ func TestAParseErrorDoesNotLogTheFilesValues(t *testing.T) {
 	assert.NotContains(t, logged.String(), "hunter2")
 }
 
+// printedBy is what a function writes to standard output and standard error:
+func printedBy(t *testing.T, f func()) string {
+	t.Helper()
+	printed, err := os.Create(filepath.Join(t.TempDir(), "printed"))
+	require.NoError(t, err)
+	out, errs, logs := os.Stdout, os.Stderr, log.Writer()
+	os.Stdout, os.Stderr = printed, printed
+	log.SetOutput(printed)
+	defer func() {
+		os.Stdout, os.Stderr = out, errs
+		log.SetOutput(logs)
+		_ = printed.Close()
+	}()
+	f()
+	text, err := os.ReadFile(printed.Name())
+	require.NoError(t, err)
+	return string(text)
+}
+
 // The protocol's errors-in-logs: a parser's message can quote the file, which none of these may have in the log, whether or
 // not the parser accepts them.
 func TestAnUnreadableFileIsNotQuotedInTheLog(t *testing.T) {
@@ -63,12 +83,15 @@ func TestAnUnreadableFileIsNotQuotedInTheLog(t *testing.T) {
 		"only text":              "always-wonder",
 		"text as flagValues":     "flagValues: always-wonder",
 		"wrong tag":              "flagValues:\n  chago: !!int always-wonder\n",
+		"unknown directive":      "%always-wonder 1\n---\nflagValues:\n  chago: 1\n",
 		"bad merge":              "flagValues:\n  chago: {<<: always-wonder}\n",
 		"bad key":                "flagValues:\n  \"http://isaan/?always-wonder\": !!int x\n",
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, logged := yamlOverride(t, yaml)
+			var logged *bytes.Buffer
+			printed := printedBy(t, func() { _, logged = yamlOverride(t, yaml) })
 			assert.NotContains(t, logged.String(), "always-wonder")
+			assert.Empty(t, printed, "nothing is written to standard output or error, by a library either")
 			if name != "unknown tag" {
 				assert.NotEmpty(t, logged.String())
 			}

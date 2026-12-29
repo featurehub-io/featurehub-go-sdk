@@ -147,12 +147,10 @@ func TestAProviderCarriesOnWithItsNewConnection(t *testing.T) {
 	ling := map[string]any{openfeature.TargetingKey: "ling"}
 	for name, test := range map[string]struct {
 		key           string
-		init          openfeature.EvaluationContext // given to the replacement's Init
-		attributes    map[string]any                // the user's, but for the plan
-		between, then string                        // the plan read between the two connections, and after the interval
+		attributes    map[string]any // the user's, but for the plan
+		between, then string         // the plan read between the two connections, and after the interval
 	}{
-		"read":                  {key: "default/env/key", init: openfeature.NewEvaluationContext("ling", map[string]any{"plan": "free"}), attributes: ling, then: "free"},
-		"read, no context":      {key: "default/env/key", attributes: ling, then: "free"},
+		"read":                  {key: "default/env/key", attributes: ling, then: "free"},
 		"plan changes":          {key: "default/env/key", attributes: ling, then: "paid"},
 		"changed between":       {key: "default/env/key", attributes: ling, between: "paid", then: "paid"},
 		"anonymous":             {key: "default/env/key", then: "free"},
@@ -209,7 +207,12 @@ func TestAProviderCarriesOnWithItsNewConnection(t *testing.T) {
 				current = test.between
 				_ = read(current)
 			}
-			require.NoError(t, provider.Init(test.init))
+			// (an anonymous user's context may be left out: the provider still has it)
+			again := openfeature.EvaluationContext{}
+			if user != "" {
+				again = openfeature.NewEvaluationContext(user, map[string]any{"plan": current})
+			}
+			require.NoError(t, provider.Init(again))
 			require.Equal(t, []string{header("free"), header(current)}, contexts())
 			assert.Equal(t, header(current), read(current).Value)
 
@@ -219,4 +222,90 @@ func TestAProviderCarriesOnWithItsNewConnection(t *testing.T) {
 			assert.Equal(t, []string{header("free"), header(current), header(test.then)}, contexts(), "exactly one more")
 		})
 	}
+}
+
+// Initialising again after a first try failed, with nothing closed between: the connection it has carries on, with the
+// context now given, and no other is made.
+func TestInitialisingAgainAfterAFailureHasTheNewContext(t *testing.T) {
+	for _, interval := range []time.Duration{0, time.Hour} {
+		for _, active := range []bool{true, false} {
+			for name, plan := range map[string]string{"same context": "free", "changed plan": "paid"} {
+				t.Run(fmt.Sprint(name, " ", interval, " active ", active), func(t *testing.T) {
+					server := &contextServer{answer: func(n int, w http.ResponseWriter, _ *http.Request) bool {
+						if n == 1 {
+							w.WriteHeader(http.StatusServiceUnavailable)
+						}
+						return n == 1
+					}}
+					connections := 0
+					provider := core.NewConfig(server.start(t).URL, "default/env/key", func(config *core.Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+						connections++
+						return NewPollingClient(config, repository)
+					})
+					provider.Logger.SetOutput(io.Discard)
+					t.Cleanup(provider.Shutdown)
+					if active {
+						provider.ActiveRest(interval)
+					} else {
+						provider.PassiveRest(interval)
+					}
+					provider.WithWaitForData(100 * time.Millisecond)
+					require.Error(t, provider.Init(openfeature.NewEvaluationContext("ling", map[string]any{"plan": "free"})))
+					provider.WithWaitForData(2 * time.Second)
+					require.NoError(t, provider.Init(openfeature.NewEvaluationContext("ling", map[string]any{"plan": plan})))
+					want := "plan=" + plan + ",userkey=ling"
+					result := provider.StringEvaluation(t.Context(), "dessert", "none", openfeature.FlattenedContext{openfeature.TargetingKey: "ling", "plan": plan})
+					assert.Equal(t, want, result.Value)
+					assert.Equal(t, []string{freeHeader + " ", want + " "}, server.seen())
+					assert.Equal(t, 1, connections)
+				})
+			}
+		}
+	}
+}
+
+// earlyReader reads flags at each step of a change of context: before the client is told of it, and just after.
+type earlyReader struct {
+	*FeatureHubPollingClient
+	read func()
+}
+
+func (e *earlyReader) ContextChange(header string) {
+	e.read()
+	e.FeatureHubPollingClient.ContextChange(header)
+	e.read()
+}
+
+// The protocol's early-context-features: a flag read while the user's plan is changing, by when a passive poll is due, can't
+// ask for the new context's features before the change does, nor be answered with them and have them asked for again.
+func TestAReadCannotGetInBeforeAChangeOfContext(t *testing.T) {
+	const interval = 100 * time.Millisecond
+	server := &contextServer{}
+	var client *earlyReader
+	var provider *core.Config
+	var reads sync.WaitGroup
+	provider = core.NewConfig(server.start(t).URL, "default/env/key", func(config *core.Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+		polling, err := NewPollingClient(config, repository)
+		client = &earlyReader{FeatureHubPollingClient: polling, read: func() {}}
+		return client, err
+	})
+	provider.Logger.SetOutput(io.Discard)
+	t.Cleanup(provider.Shutdown)
+	provider.PassiveRest(interval)
+	provider.WithWaitForData(2 * time.Second)
+	require.NoError(t, provider.Init(openfeature.NewEvaluationContext("ling", map[string]any{"plan": "free"})))
+	time.Sleep(interval + 10*time.Millisecond) // a poll is due
+
+	paid := func() openfeature.StringResolutionDetail {
+		return provider.StringEvaluation(t.Context(), "dessert", "none", openfeature.FlattenedContext{openfeature.TargetingKey: "ling", "plan": "paid"})
+	}
+	client.read = func() {
+		for range 4 {
+			reads.Go(func() { assert.Equal(t, paidHeader, paid().Value) })
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	assert.Equal(t, paidHeader, paid().Value, "the wait for the change ends")
+	reads.Wait()
+	assert.Equal(t, []string{freeHeader + " ", paidHeader + " "}, server.seen(), "one request with paid")
 }
