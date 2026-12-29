@@ -54,8 +54,9 @@ func (c *Config) Init(evaluationContext openfeature.EvaluationContext) error {
 // provider's one active context: an evaluation with other attributes for the same user changes it, and
 // waits for that context's features (see resolve). A context with another user key is refused, with an INVALID_CONTEXT
 // error, and the provider goes on serving its user. One with no user key doesn't say who the user is: the first
-// evaluation does. Once the user is known, it is refused as another user's is, also when Init is called again after it
+// evaluation does. Once the user is known, it is refused as another user's is when Init is called again after it
 // failed, or after Streaming, ActiveRest or PassiveRest closed the connection (only Init makes a new one: reads don't).
+// While the provider is running it changes nothing, and Init succeeds.
 //
 // It fails with a PROVIDER_FATAL error if FeatureHub stops the connection for good (e.g. the SDK key is rejected)
 // or the config is invalid or shut down (a new provider is then needed). If the features just have not arrived in time,
@@ -81,6 +82,16 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 			}
 		}
 		sent = newSentContext(fhContext)
+		// a provider that is running (and now registered for another domain, say) carries on as it is, with its user and
+		// their context, if this one has no user key (the protocol's one_user_enforced.already_running)
+		if sent.user == "" {
+			if client := c.runningClient(); client != nil {
+				if client.Stopped() {
+					return initError(c.stopError(client))
+				}
+				return nil
+			}
+		}
 	}
 	if err := c.connectWithin(ctx, start, sent); err != nil {
 		return err
@@ -90,7 +101,10 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 		return err
 	}
 	if sent != nil {
-		return c.waitForContext(ctx, start, sent.header)
+		if err := c.waitForContext(ctx, start, sent.header); err != nil {
+			return err
+		}
+		c.running.Store(true)
 	}
 	return nil
 }
@@ -207,6 +221,7 @@ func (c *Config) gaveUpOnContext(repository *ClientFeatureHubRepository, err err
 		return nil
 	}
 	c.announceContext = true
+	c.running.Store(false)
 	return err
 }
 
@@ -311,6 +326,7 @@ func (c *Config) gaveUp(err error) error {
 	default:
 	}
 	c.announceReady = true
+	c.running.Store(false)
 	return err
 }
 
@@ -337,6 +353,9 @@ func (c *Config) featuresReady() {
 		close(c.ready)
 	}
 	announce := c.announceReady
+	if announce {
+		c.running.Store(true)
+	}
 	c.readyMu.Unlock()
 
 	if announce {
@@ -358,6 +377,7 @@ func (c *Config) contextFeatures() {
 	announce := false
 	if repository := c.repo(); c.announceContext && repository != nil && repository.featuresFor(c.context.activeHeader()) {
 		announce, c.announceContext = true, false
+		c.running.Store(true)
 	}
 	c.readyMu.Unlock()
 	if announce {

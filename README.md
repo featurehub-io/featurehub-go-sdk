@@ -98,6 +98,11 @@ import (
 log line, error or event has an SDK key in it, nor the query, user or password of a URL: errors from the network say what
 went wrong, but not where.
 
+This doesn't cover what your own code, or Go's, writes. An `http.Client` you give the SDK (for snapshots or updates), and
+whatever you replace `http.DefaultTransport` with, see each request's whole URL, with the SDK key in it, and its headers,
+with the evaluation context: don't log them there. If a server sends more than its response should have, Go's `net/http`
+writes the extra text to the standard `log` package's logger, and it could repeat the URL.
+
 If `serverAddress` is empty, `client.New` reads it from the `FEATUREHUB_EDGE_URL` environment variable. If `sdkKey`
 is empty, it reads `FEATUREHUB_CLIENT_API_KEY`, or else `FEATUREHUB_SERVER_API_KEY`. It is not an error for them
 to be missing (`client.New("", "")` still returns a provider), but the provider fails to initialise without both,
@@ -289,9 +294,9 @@ The first user key the provider is given (`targetingKey`), when it is registered
 other is refused with `INVALID_CONTEXT`, nothing is requested for it, and the provider goes on serving its own user. No user
 key at all is another user too, so if the user isn't in OpenFeature's global context, every read must give their key. A user
 who signs in or out is a different user: close this provider (`openfeature.Shutdown()`), then set the new context and register
-a new provider. Once the user is known, registering the same provider again (for another domain, after a failed `Init`, or
-after changing how it connects) needs their key too: with none in OpenFeature's global context, `Init` fails with
-`INVALID_CONTEXT` and requests nothing.
+a new provider. Once the user is known, registering the same provider again after a failed `Init`, or after changing how it
+connects, needs their key too: with none in OpenFeature's global context, `Init` fails with `INVALID_CONTEXT` and requests
+nothing. Registering a provider that is running for another domain needs no key: it carries on as it is.
 
 That user's own attributes may change (their plan, say). The first read with the changed context fetches its features
 and waits for them, for up to `WithWaitForData` (10 seconds if it isn't set). If they haven't arrived by then, the read

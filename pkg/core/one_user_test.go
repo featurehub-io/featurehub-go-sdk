@@ -59,11 +59,10 @@ func TestAnotherUsersInitIsRefused(t *testing.T) {
 }
 
 // The protocol's another-user-after-restart: once the user is known, initialising again with no user key (OpenFeature's
-// global context often has none) is another user's: it fails and requests nothing, whether the provider is connected, its
-// connection has been closed, or its last initialisation failed. The user's own key is then accepted.
+// global context often has none) is another user's: it fails and requests nothing, if its connection has been closed or its last
+// initialisation failed. (One that is running carries on: see known_user_test.go.) The user's own key is then accepted.
 func TestInitialisingAgainWithNoUserKey(t *testing.T) {
 	closed := map[string]func(*Config){
-		"connected":            func(*Config) {},
 		"closed, active rest":  func(c *Config) { c.ActiveRest(time.Hour) },
 		"closed, passive rest": func(c *Config) { c.PassiveRest(time.Hour) },
 	}
@@ -123,7 +122,6 @@ func TestInitialisingAgainBeforeTheUserIsKnown(t *testing.T) {
 	require.NoError(t, config.Init(openfeature.EvaluationContext{}))
 	_ = readPastry(config, "free")
 	assertRefused(t, config.StringEvaluation(t.Context(), "pastry", "none", openfeature.FlattenedContext{openfeature.TargetingKey: "orm"}).Error())
-	assertInitRefused(t, config.Init(openfeature.EvaluationContext{}))
 }
 
 func assertInitRefused(t *testing.T, err error) {

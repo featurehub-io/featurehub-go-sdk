@@ -512,8 +512,14 @@ func (r *ClientFeatureHubRepository) contextChanged(header string) {
 	if previous != nil {
 		r.changes++
 	}
-	if previous == nil || !r.received {
-		return // the first context: whatever is held is its own
+	if !r.received {
+		return
+	}
+	if previous == nil {
+		// the first context: whatever is held is its own, unless it is known to be for another
+		held, known := r.featuresContext()
+		r.awaiting = known && held != header
+		return
 	}
 	r.awaiting = true
 	if _, known := r.featuresContext(); !known {

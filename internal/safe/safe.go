@@ -22,7 +22,7 @@ import (
 type Err struct {
 	message string
 	is      []error
-	cause   error // the error it describes, only to match with errors.Is
+	matches func(target error) bool // whether the error it describes matches (errors.Is)
 }
 
 func (e *Err) Error() string { return e.message }
@@ -32,7 +32,7 @@ func (e *Err) Unwrap() []error { return e.is }
 
 // Is matches what the error it describes does:
 func (e *Err) Is(target error) bool {
-	return e.cause != nil && errors.Is(e.cause, target)
+	return e.matches != nil && e.matches(target)
 }
 
 // New makes an error of a message that is known to be safe.
@@ -57,7 +57,8 @@ func Error(err error) error {
 	}
 
 	described := describe(err)
-	described.cause = err
+	// (in a function, not a field, which an error reporter could write out with everything in it)
+	described.matches = func(target error) bool { return errors.Is(err, target) }
 	return described
 }
 
