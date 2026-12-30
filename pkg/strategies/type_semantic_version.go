@@ -1,148 +1,49 @@
 package strategies
 
-import (
-	"fmt"
-	"regexp"
-	"strings"
-
-	"github.com/mcuadros/go-version"
-)
-
 // TypeSemanticVersion is for semver values (eg 2.1.3):
 const TypeSemanticVersion = "SEMANTIC_VERSION"
 
-// SemanticVersion asserts the given parameters then passes on for evaluation:
+// SemanticVersion matches a SEMANTIC_VERSION attribute (rollout-strategies.yaml matchers.SEMANTIC_VERSION). The
+// supplied value is a SemVer 2.0.0 version (parseSemver: an optional leading "v", a missing minor or patch is 0),
+// ordered by SemVer precedence, so 1.2.3-beta is lower than 1.2.3; one that is not a version never matches.
+// EQUALS, GREATER, GREATER_EQUALS, LESS and LESS_EQUALS compare it with each option that is a version, ANY option
+// satisfying it; NOT_EQUALS: none is equal. INCLUDES and EXCLUDES: it satisfies any, or none, of the options as
+// node-semver ranges (^1.2, >=1.0.0 <2.0.0, 1.x || >=3.0.0). Options that are not versions (or ranges) are ignored,
+// as nil ones are. STARTS_WITH, ENDS_WITH and REGEX never match. It never returns an error.
 func SemanticVersion(conditional string, options []interface{}, value interface{}) (bool, error) {
-
-	// Type assert the value:
-	assertedValue, ok := value.(string)
+	supplied, ok := parseSemver(JSToString(value))
 	if !ok {
-		return false, fmt.Errorf("Unable to assert value (%v) as string", value)
+		return false, nil
 	}
-
-	// Type assert all of the options:
-	var assertedOptions []string
-	for _, option := range options {
-		assertedOption, ok := option.(string)
-		if !ok {
-			return false, fmt.Errorf("Unable to assert value (%v) as string", option)
-		}
-		assertedOptions = append(assertedOptions, assertedOption)
+	compare := func(test func(int) bool) bool {
+		return anyOf(stringValues(options), func(option string) bool {
+			version, ok := parseSemver(option)
+			return ok && test(supplied.compare(version))
+		})
 	}
-
-	return evaluateSemanticVersion(conditional, assertedOptions, assertedValue), nil
-}
-
-// evaluateSemanticVersion makes evaluations for TypeSemanticVersion values:
-func evaluateSemanticVersion(conditional string, options []string, value string) bool {
-
-	// Make sure we have a value:
-	if len(value) == 0 {
-		return false
+	inRange := func() bool {
+		return anyOf(stringValues(options), func(option string) bool {
+			r, ok := cachedSemverRange(option)
+			return ok && r.contains(supplied)
+		})
 	}
-
 	switch conditional {
-
 	case ConditionalEquals:
-		// Return true if the value is equal to any of the options:
-		for _, option := range options {
-			if value == option {
-				return true
-			}
-		}
-		return false
-
+		return compare(func(c int) bool { return c == 0 }), nil
 	case ConditionalNotEquals:
-		// Return false if the value is equal to any of the options:
-		for _, option := range options {
-			if value == option {
-				return false
-			}
-		}
-		return true
-
-	case ConditionalEndsWith:
-		// Return true if the value ends with any of the options:
-		for _, option := range options {
-			if strings.HasSuffix(value, option) {
-				return true
-			}
-		}
-		return false
-
-	case ConditionalStartsWith:
-		// Return true if the value starts with any of the options:
-		for _, option := range options {
-			if strings.HasPrefix(value, option) {
-				return true
-			}
-		}
-		return false
-
-	case ConditionalLess:
-		// Return false if the value is greater than or equal to any of the options:
-		for _, option := range options {
-			if version.Compare(value, option, ">=") {
-				return false
-			}
-		}
-		return true
-
-	case ConditionalLessEquals:
-		// Return false if the value is greater than any of the options:
-		for _, option := range options {
-			if version.Compare(value, option, ">") {
-				return false
-			}
-		}
-		return true
-
+		return !compare(func(c int) bool { return c == 0 }), nil
 	case ConditionalGreater:
-		// Return false if the value is less than or equal to any of the options:
-		for _, option := range options {
-			if version.Compare(value, option, "<=") {
-				return false
-			}
-		}
-		return true
-
+		return compare(func(c int) bool { return c > 0 }), nil
 	case ConditionalGreaterEquals:
-		// Return false if the value is less than any of the options:
-		for _, option := range options {
-			if version.Compare(value, option, "<") {
-				return false
-			}
-		}
-		return true
-
-	case ConditionalExcludes:
-		// Return false if the value contains any of the options:
-		for _, option := range options {
-			if strings.Contains(value, option) {
-				return false
-			}
-		}
-		return true
-
+		return compare(func(c int) bool { return c >= 0 }), nil
+	case ConditionalLess:
+		return compare(func(c int) bool { return c < 0 }), nil
+	case ConditionalLessEquals:
+		return compare(func(c int) bool { return c <= 0 }), nil
 	case ConditionalIncludes:
-		// Return true if the value contains any of the options:
-		for _, option := range options {
-			if strings.Contains(value, option) {
-				return true
-			}
-		}
-		return false
-
-	case ConditionalRegex:
-		// Return true if the value matches any of the regex options:
-		for _, option := range options {
-			if matched, _ := regexp.MatchString(option, value); matched {
-				return true
-			}
-		}
-		return false
-
-	default:
-		return false
+		return inRange(), nil
+	case ConditionalExcludes:
+		return !inRange(), nil
 	}
+	return false, nil
 }
