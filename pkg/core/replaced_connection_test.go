@@ -115,7 +115,9 @@ func TestAStaleEventStillHeldIsDroppedWithItsConnection(t *testing.T) {
 	config.ActiveRest(2 * time.Hour)
 	require.NoError(t, config.Init(openfeature.EvaluationContext{}))
 	time.Sleep(3 * afterInitDelay)
-	assert.Empty(t, drainEvents(config))
+	for _, event := range drainEvents(config) {
+		assert.Equal(t, openfeature.ProviderReady, event.EventType, "the new connection's features have arrived")
+	}
 }
 
 // ... nor is one that OpenFeature has not read yet, though what else it has not read is:
@@ -250,4 +252,86 @@ func TestAReadCarriesOnWaitingForTheNewConnection(t *testing.T) {
 	assert.NoError(t, result.Error())
 	assert.Equal(t, "paid value", result.Value)
 	assert.NoError(t, <-started)
+}
+
+// A connection that is stopped, closed, and can't be replaced (or whose replacement can't be made) stays as it was: only one that is
+// made starts afresh.
+func TestAConnectionThatCannotBeMadeClearsNothing(t *testing.T) {
+	var sources []*planSource
+	config := newReplaceableProvider(t, &sources)
+	time.Sleep(2 * afterInitDelay)
+	config.ReportStoppedFrom(sources[0].repository, errors.NewStopReason(errors.ErrKeyRejected, "status 403"), "refused", nil)
+	require.True(t, config.ConnectionFailed())
+	provide := config.EdgeProvider
+	config.EdgeProvider = func(*Config, interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+		return nil, errors.NewErrBadConfig("it can't be made")
+	}
+	config.ActiveRest(2 * time.Hour)
+	require.Error(t, config.Init(openfeature.EvaluationContext{}))
+	assert.True(t, config.ConnectionFailed())
+	config.ActiveRest(-time.Hour)
+	require.Error(t, config.Init(openfeature.EvaluationContext{}))
+	assert.True(t, config.ConnectionFailed())
+	time.Sleep(2 * afterInitDelay)
+	events := drainEvents(config)
+	require.NotEmpty(t, events)
+	for _, event := range events {
+		assert.Equal(t, openfeature.ProviderStale, event.EventType)
+	}
+
+	config.EdgeProvider = provide
+	config.ActiveRest(time.Hour)
+	require.NoError(t, config.Init(openfeature.EvaluationContext{}))
+	assert.False(t, config.ConnectionFailed())
+	time.Sleep(2 * afterInitDelay)
+	events = drainEvents(config)
+	require.Len(t, events, 1)
+	assert.Equal(t, openfeature.ProviderReady, events[0].EventType)
+}
+
+// A new connection that stops as it is made is reported once, and leaves the provider stale:
+func TestANewConnectionThatStopsTooIsReportedOnce(t *testing.T) {
+	var sources []*planSource
+	config := newReplaceableProvider(t, &sources)
+	time.Sleep(2 * afterInitDelay)
+	config.ReportStoppedFrom(sources[0].repository, errors.NewStopReason(errors.ErrKeyRejected, "status 403"), "refused", nil)
+	require.Len(t, drainEvents(config), 1)
+	config.EdgeProvider = func(config *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+		source := &planSource{repository: repository}
+		source.stop(errors.ErrKeyRejected)
+		config.ReportStoppedFrom(repository, errors.NewStopReason(errors.ErrKeyRejected, "status 403"), "refused", nil)
+		return source, nil
+	}
+	config.ActiveRest(2 * time.Hour)
+	require.Error(t, config.Init(openfeature.EvaluationContext{}))
+	time.Sleep(2 * afterInitDelay)
+	events := drainEvents(config)
+	require.Len(t, events, 1)
+	assert.Equal(t, openfeature.ProviderStale, events[0].EventType)
+}
+
+// The protocol's listeners-still-true: a listener that only closes the connection doesn't keep the next from being told, and if
+// the first replaces it with one that stops too, the second is told of that once.
+func TestListenersAreToldWhatIsStillTrue(t *testing.T) {
+	for name, replace := range map[string]bool{"closed": false, "replaced by one that stops too": true} {
+		t.Run(name, func(t *testing.T) {
+			var sources []*planSource
+			config := newReplaceableProvider(t, &sources)
+			second, once := 0, false
+			config.AddConnectionEventListener(func(models.ConnectionEvent) {
+				if once {
+					return
+				}
+				once = true
+				config.ActiveRest(2 * time.Hour)
+				if replace {
+					assert.NoError(t, config.Init(openfeature.EvaluationContext{}))
+					config.ReportStoppedFrom(sources[1].repository, errors.NewStopReason(errors.ErrKeyRejected, "status 403"), "its own", nil)
+				}
+			})
+			config.AddConnectionEventListener(func(models.ConnectionEvent) { second++ })
+			config.ReportStoppedFrom(sources[0].repository, errors.NewStopReason(errors.ErrKeyRejected, "status 403"), "the old one", nil)
+			assert.Equal(t, 1, second)
+		})
+	}
 }

@@ -6,6 +6,7 @@ import (
 	goerrors "errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"time"
 
@@ -373,7 +374,11 @@ func (c *Config) featuresReady() {
 	}
 }
 
+// emitReady emits PROVIDER_READY, which is also the news that a connection replacing a stopped one has its features:
 func (c *Config) emitReady() {
+	c.eventsMu.Lock()
+	c.replacedEnd = nil
+	c.eventsMu.Unlock()
 	c.emitAfterInit(openfeature.Event{
 		EventType:            openfeature.ProviderReady,
 		ProviderEventDetails: openfeature.ProviderEventDetails{Message: "FeatureHub features have arrived"},
@@ -381,7 +386,8 @@ func (c *Config) emitReady() {
 }
 
 // contextFeatures is called (by the repository) when a full set of features has arrived. It wakes whatever waits for a
-// context's features, and emits PROVIDER_READY if an Init has given up waiting for them:
+// context's features, and emits PROVIDER_READY if an Init has given up waiting for them, or if they are the first of a
+// connection that replaced one that had stopped for good (the protocol's transport.replaced_connection.starts_afresh):
 func (c *Config) contextFeatures() {
 	c.readyMu.Lock()
 	announce := false
@@ -390,6 +396,9 @@ func (c *Config) contextFeatures() {
 		c.running.Store(true)
 	}
 	c.readyMu.Unlock()
+	c.eventsMu.Lock()
+	announce = announce || c.replacedEnd != nil
+	c.eventsMu.Unlock()
 	if announce {
 		c.emitReady()
 	}
@@ -474,7 +483,8 @@ func (c *Config) emitAfterInit(event openfeature.Event) {
 
 // initStarted records an Init starting, and returns the function to call when it returns. The events held are then
 // emitted, once OpenFeature has recorded its result. A provider that has gone stale says so again (it may be registered
-// for another domain), as OpenFeature has just made it READY:
+// for another domain), as OpenFeature has just made it READY. So does one whose stopped connection has been replaced by one
+// that has no features yet:
 func (c *Config) initStarted() func() {
 	c.eventsMu.Lock()
 	defer c.eventsMu.Unlock()
@@ -485,8 +495,13 @@ func (c *Config) initStarted() func() {
 		defer c.eventsMu.Unlock()
 		c.initsRunning--
 		c.settling++
-		if staleAlready && c.stale != nil {
-			c.hold(*c.stale)
+		stale := c.stale
+		if !staleAlready || stale == nil {
+			stale = c.replacedEnd
+		}
+		isStale := func(event openfeature.Event) bool { return event.EventType == openfeature.ProviderStale }
+		if stale != nil && isStale(*stale) && !slices.ContainsFunc(c.heldEvents, isStale) {
+			c.hold(*stale)
 		}
 		time.AfterFunc(afterInitDelay, func() {
 			c.eventsMu.Lock()

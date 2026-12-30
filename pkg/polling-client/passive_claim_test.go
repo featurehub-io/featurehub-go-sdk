@@ -57,3 +57,19 @@ func TestAReadAsAPassiveRequestFinishesMakesNoOther(t *testing.T) {
 		})
 	}
 }
+
+// The first Connect after a read has already asked makes no request, so the features are no fresher for it: the next read once
+// the interval has passed since that request still makes one.
+func TestConnectingAfterAPassiveRequestDoesNotPutOffTheNext(t *testing.T) {
+	server := &contextServer{}
+	provider := providerFor(t, server.start(t).URL).PassiveRest(200 * time.Millisecond)
+	client, err := NewPollingClient(provider, core.NewClientFeatureHubRepository(provider.Logger))
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+	require.NoError(t, client.Poll())
+	time.Sleep(250 * time.Millisecond)
+	client.Connect()
+	require.Len(t, server.seen(), 1)
+	require.NoError(t, client.Poll())
+	assert.Eventually(t, func() bool { return len(server.seen()) == 2 }, 150*time.Millisecond, 5*time.Millisecond)
+}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/limits"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/safe"
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/interfaces"
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
@@ -82,6 +83,7 @@ type Config struct {
 	settling          int                                 // Inits that returned less than afterInitDelay ago
 	heldEvents        []openfeature.Event                 // events waiting for Init's result to be recorded (see emitAfterInit)
 	stale             *openfeature.Event                  // the PROVIDER_STALE, once the source has stopped for good
+	replacedEnd       *openfeature.Event                  // how the connection a new one replaced had ended, until the new one's features arrive
 	// Snapshot, if set, makes the provider get its features from a snapshot server (your own server re-serving
 	// FeatureHub's features, see the snapshot package) instead of from FeatureHub: ServerAddress and SDKKey must
 	// then be empty. Set it before the provider is registered.
@@ -475,8 +477,10 @@ func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, error)
 
 	// closed was checked under edgeMu, which Close needs, so the repository is never nil here
 	repository := c.repo()
-	client, err := c.EdgeProvider(c, &connectionRepository{ClientFeatureHubRepository: repository, connection: c.newConnection(repository)})
+	connection, undo := c.newConnection(repository)
+	client, err := c.EdgeProvider(c, &connectionRepository{ClientFeatureHubRepository: repository, connection: connection})
 	if err != nil {
+		undo()
 		return nil, err
 	}
 	c.client = client
@@ -506,31 +510,59 @@ func (c *Config) runningClient() interfaces.EdgeClient {
 }
 
 // newConnection forgets how an earlier edge client stopped (it was rejected, or the environment was stale), as a new one
-// starts afresh, and returns the new one's connection (see connectionRepository). Nothing the earlier one still brings or
-// reports counts from here on:
-func (c *Config) newConnection(repository *ClientFeatureHubRepository) int {
+// starts afresh (the protocol's transport.replaced_connection.starts_afresh), and returns the new one's connection (see
+// connectionRepository). Nothing the earlier one still brings or reports counts from here on. The provider is as up to date
+// as it was until the new one's features arrive, which contextFeatures announces. If the new one can't be made, undo puts
+// everything back.
+func (c *Config) newConnection(repository *ClientFeatureHubRepository) (connection int, undo func()) {
 	c.stopMu.Lock()
 	defer c.stopMu.Unlock()
-	c.failed.Store(false)
+	failed := c.failed.Swap(false)
 	c.eventsMu.Lock()
-	c.stale = nil
-	ofItsEnd := func(event openfeature.Event) bool {
-		return event.EventType == openfeature.ProviderStale || event.EventType == openfeature.ProviderError
+	defer c.eventsMu.Unlock()
+	stale, replacedEnd := c.stale, c.replacedEnd
+	switch {
+	case stale != nil:
+		c.replacedEnd = stale
+	case failed:
+		c.replacedEnd = &openfeature.Event{EventType: openfeature.ProviderError}
 	}
-	c.heldEvents = slices.DeleteFunc(c.heldEvents, ofItsEnd)
-	// ... nor what OpenFeature has not read yet. (Every event is sent under eventsMu, so there is room to put the others back.)
+	c.stale = nil
+	var dropped []openfeature.Event
+	drop := func(event openfeature.Event) bool {
+		ofItsEnd := event.EventType == openfeature.ProviderStale || event.EventType == openfeature.ProviderError
+		if ofItsEnd {
+			dropped = append(dropped, event)
+		}
+		return ofItsEnd
+	}
+	// what OpenFeature has not read yet goes too. (Every event is sent under eventsMu, so there is room to put the others back.)
 	for range len(c.events) {
 		select {
 		case event := <-c.events:
-			if !ofItsEnd(event) {
+			if !drop(event) {
 				c.events <- event
 			}
 		default:
 		}
 	}
-	c.eventsMu.Unlock()
-	repository.connection.reset()
-	return repository.newConnection()
+	c.heldEvents = slices.DeleteFunc(c.heldEvents, drop)
+	happened := repository.connection.reset()
+
+	return repository.newConnection(), func() {
+		c.stopMu.Lock()
+		defer c.stopMu.Unlock()
+		if !repository.connection.restore(happened) {
+			return // it reported an end of its own before it failed
+		}
+		c.failed.Store(failed)
+		c.eventsMu.Lock()
+		defer c.eventsMu.Unlock()
+		c.stale, c.replacedEnd = stale, replacedEnd
+		for _, event := range dropped {
+			c.hold(event)
+		}
+	}
 }
 
 // Validate can be called to check various config options:
@@ -566,6 +598,9 @@ func (c *Config) Validate() error {
 	// ServerAddress shouldn't be empty:
 	if len(c.ServerAddress) == 0 {
 		return errors.NewErrBadConfig("ServerAddress is required")
+	}
+	if safe.EscapedHost(c.ServerAddress) {
+		return errors.NewErrBadConfig("ServerAddress is not a valid URL")
 	}
 
 	if c.EdgeType() != models.EdgeStreaming {
@@ -688,7 +723,7 @@ func (c *Config) reportStopped(from *contextReceiver, reason error, message stri
 			ProviderEventDetails: openfeature.ProviderEventDetails{Message: message, EventMetadata: metadata},
 		}
 		c.eventsMu.Lock()
-		c.stale = &event
+		c.stale, c.replacedEnd = &event, nil
 		c.eventsMu.Unlock()
 		c.emitAfterInit(event)
 		return
@@ -701,6 +736,9 @@ func (c *Config) reportStopped(from *contextReceiver, reason error, message stri
 	}
 	logger.WithError(reason).WithFields(details).Error(message)
 	c.failed.Store(true)
+	c.eventsMu.Lock()
+	c.replacedEnd = nil
+	c.eventsMu.Unlock()
 	c.emit(openfeature.Event{
 		EventType: openfeature.ProviderError,
 		ProviderEventDetails: openfeature.ProviderEventDetails{
@@ -871,6 +909,8 @@ func (c *Config) validateSnapshot() error {
 	switch {
 	case c.Snapshot.URL == "":
 		return errors.NewErrBadConfig("the snapshot URL is required")
+	case safe.EscapedHost(c.Snapshot.URL):
+		return errors.NewErrBadConfig("the snapshot URL is not a valid URL")
 	case c.ServerAddress != "" || c.SDKKey != "" || len(c.additionalSDKKeys) != 0:
 		return errors.NewErrBadConfig("a snapshot URL can't be used with a server address or SDK key")
 	case c.EdgeType() == models.EdgeStreaming:

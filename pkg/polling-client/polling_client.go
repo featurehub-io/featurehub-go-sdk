@@ -110,7 +110,9 @@ func (c *FeatureHubPollingClient) Connect() {
 		seen = c.finishedPolls()
 	}
 	c.connected = true
-	c.claimInterval()
+	if seen == c.finishedPolls() {
+		c.claimInterval() // (otherwise no request is made, so the features get no fresher)
+	}
 	c.mu.Unlock()
 
 	c.pollAfter(seen, nil, nil)

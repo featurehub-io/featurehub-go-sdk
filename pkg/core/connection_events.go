@@ -30,12 +30,28 @@ func (e *connectionEvents) has(event models.ConnectionEvent) bool {
 	return false
 }
 
-// reset forgets what has happened, when a new connection starts. The listeners stay, and are told of its own end:
-func (e *connectionEvents) reset() {
+// reset forgets what has happened, which it returns, when a new connection starts. The listeners stay, and are told of its
+// own end:
+func (e *connectionEvents) reset() []models.ConnectionEvent {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	happened := e.happened
 	e.happened = nil
 	e.resets++
+	return happened
+}
+
+// restore undoes reset, when the new connection could not be made. It does nothing, and returns false, if something has
+// happened since:
+func (e *connectionEvents) restore(happened []models.ConnectionEvent) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.happened) > 0 {
+		return false
+	}
+	e.happened = happened
+	e.resets--
+	return true
 }
 
 // tell tells listener of an event of the connection that resets counted, unless that has been replaced since: a listener
