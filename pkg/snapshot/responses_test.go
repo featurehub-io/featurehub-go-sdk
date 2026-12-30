@@ -115,7 +115,7 @@ func TestTheSnapshotClientNeverLogsAURL(t *testing.T) {
 			assert.Less(t, time.Since(start), 250*time.Millisecond, "with an interval of 0, Init fails with the only request")
 			assert.NotContains(t, err.Error(), "hunter2")
 			assert.NotContains(t, logged.String(), "hunter2")
-			assert.Contains(t, logged.String(), "/snapshot", "the server is still named")
+			assert.Contains(t, logged.String(), "http://127.0.0.1:", "the server is still named")
 			if name == "status text" {
 				assert.Contains(t, logged.String(), "503")
 			}

@@ -42,6 +42,7 @@ func TestInitialisingARunningProviderMakesNoRequest(t *testing.T) {
 		require.NoError(t, config.Init(onPlan("free")))
 		time.Sleep(500 * time.Millisecond) // for the passive interval to pass
 		require.NoError(t, config.Init(openfeature.EvaluationContext{}))
+		require.NoError(t, config.Init(openfeature.NewTargetlessEvaluationContext(map[string]any{"plan": "paid"})))
 		require.Error(t, config.Init(openfeature.NewEvaluationContext("orm", nil)))
 		require.NoError(t, config.Init(onPlan("paid")))
 		time.Sleep(100 * time.Millisecond) // for a needless request to arrive
@@ -140,6 +141,46 @@ func TestAPlanChangedWithNoConnectionWhoseRequestFails(t *testing.T) {
 	}
 }
 
+// ... and if the user has not changed, the features held go on being served, whatever the answer to the new connection was:
+func TestAFailedReconnectionLeavesTheFeaturesServed(t *testing.T) {
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusForbidden} {
+		for _, key := range []string{"default/env/key", "default/env/key*client"} {
+			t.Run(fmt.Sprint(status, " ", key), func(t *testing.T) {
+				var down atomic.Bool
+				server := newPlanServer(t, func(string) int {
+					if down.Load() {
+						return status
+					}
+					return http.StatusOK
+				})
+				config := New(server.URL, key).ActiveRest(time.Hour)
+				t.Cleanup(config.Shutdown)
+				config.WithWaitForData(500 * time.Millisecond)
+				domain := t.Name()
+				require.NoError(t, openfeature.SetNamedProviderWithContextAndWait(t.Context(), domain, config))
+				client := openfeature.NewClient(domain)
+				read := func() (string, error) { return client.StringValue(t.Context(), "dessert", "none", onPlan("free")) }
+				held, err := read()
+				require.NoError(t, err)
+				before := server.total()
+
+				down.Store(true)
+				config.PassiveRest(time.Hour)
+				t.Log("initialised again:", openfeature.SetNamedProviderWithContextAndWait(t.Context(), domain+" again", config))
+				for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end) && !t.Failed(); time.Sleep(5 * time.Millisecond) {
+					for _, name := range []string{domain, domain + " again"} {
+						client = openfeature.NewClient(name)
+						value, err := read()
+						assert.NoError(t, err, name)
+						assert.Equal(t, held, value, name)
+					}
+				}
+				assert.Equal(t, before+1, server.total())
+			})
+		}
+	}
+}
+
 // everythingIn writes out a value with all it refers to, private fields included, as an error reporter can:
 func everythingIn(value reflect.Value, seen map[uintptr]bool, out *strings.Builder) {
 	switch value.Kind() {
@@ -176,7 +217,8 @@ func TestAHostThatIsNotAURLIsNotRepeated(t *testing.T) {
 	for _, host := range []string{"http://kwong:hunter2@bad host", "http://[::1?token=hunter2", "http://isaan/%zz?token=hunter2", "kwong:hunter2@isaan", "http://isaan:hunter2",
 		"isaan.example/?token=hunter2", "kwong:hunter2@isaan.example:8085/features?token=hunter2", "http://kwong:hunter2/features",
 		"kwong:hunter2/path", "kwong:hunter2", "http://127.0.0.1:1/hunter2@isaan.example", "http:/kwong:hunter2@isaan.example", "http:kwong:hunter2@isaan.example",
-		"kwong://hunter2/path"} {
+		"kwong://hunter2/path", "//hunter2/path", "http://127.0.0.1:1/hunter2?word@isaan.example", "http://127.0.0.1:1/hunter2#word@isaan.example",
+		"http://127.0.0.1:1/hunter2%40isaan.example", "http://127.0.0.1:1/hunter2?word%40isaan.example", "http://127.0.0.1:1/hunter2#word%40isaan.example"} {
 		for name, newConfig := range map[string]func() *core.Config{
 			"streaming":       func() *core.Config { return New(host, "default/env/hunter2*key") },
 			"active polling":  func() *core.Config { return New(host, "default/env/hunter2").ActiveRest(time.Hour) },

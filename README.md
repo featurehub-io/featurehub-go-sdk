@@ -301,7 +301,9 @@ none in OpenFeature's global context, `Init` fails with `INVALID_CONTEXT` and re
 
 Registering a provider that is already running for another domain needs no key, and requests nothing: it carries on as it is,
 and if the user's attributes have changed, the next read with them fetches their features. The exception is after you change
-how it connects, when `Init` makes the new connection, with the user's context, and waits for its features.
+how it connects, when `Init` makes the new connection, with the user's context, and waits for its features. If that fails,
+`Init` returns an error, and the provider goes on serving the features it has. Attributes given with no user key are ignored
+once the user is known.
 
 That user's own attributes may change (their plan, say). The first read with the changed context fetches its features
 and waits for them, for up to `WithWaitForData` (10 seconds if it isn't set). If they haven't arrived by then, the read
@@ -358,7 +360,8 @@ Losing the connection and reconnecting does not make the provider stale. Stoppin
   code `PROVIDER_FATAL`, and reads return `PROVIDER_FATAL`.
 
 The SDK never stops the host process. If it happens while `Init` is connecting (for example the first request is
-rejected), `Init` fails with a `PROVIDER_FATAL` error, which unwraps to an `*errors.ErrEdgeStopped` whose cause
+rejected), `Init` fails with a `PROVIDER_FATAL` error (an ordinary one for a provider that was already running, as it has
+features to serve), which unwraps to an `*errors.ErrEdgeStopped` whose cause
 says why. Use `errors.Is` with the stop reasons in `pkg/errors` to tell them apart:
 
 | Reason | Meaning |

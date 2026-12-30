@@ -63,17 +63,18 @@ func (c *Config) Init(evaluationContext openfeature.EvaluationContext) error {
 // first.
 //
 // It fails with a PROVIDER_FATAL error if FeatureHub stops the connection for good (e.g. the SDK key is rejected)
-// or the config is invalid or shut down (a new provider is then needed). If the features just have not arrived in time,
+// or the config is invalid or shut down (a new provider is then needed). If a new connection of a running provider is
+// stopped, the error is an ordinary one, and the features held go on being served. If the features just have not arrived in time,
 // or ctx is cancelled, it fails with an ordinary error, the connection carries on, and the provider emits PROVIDER_READY
 // when they do.
 func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeature.EvaluationContext) error {
 	start := time.Now()
 	defer c.initStarted()()
 	if c.closed.Load() {
-		return initError(errors.NewErrConfigClosed())
+		return c.initError(errors.NewErrConfigClosed())
 	}
 	if err := c.Validate(); err != nil {
-		return initError(err)
+		return c.initError(err)
 	}
 
 	var sent *sentContext
@@ -91,7 +92,7 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 	// next evaluation with the user's changed attributes makes it (the protocol's one_user_enforced.already_running)
 	if c.runningClient() != nil {
 		if sent != nil && sent.user != "" && !c.isUser(sent.user) {
-			return initError(errors.ErrAnotherUser)
+			return c.initError(errors.ErrAnotherUser)
 		}
 		return nil
 	}
@@ -139,7 +140,7 @@ func (c *Config) connectWithin(ctx context.Context, start time.Time, sent *sentC
 	select {
 	case err := <-result:
 		if err != nil {
-			return initError(err)
+			return c.initError(err)
 		}
 		return nil
 	case <-ctx.Done():
@@ -186,7 +187,7 @@ func (c *Config) waitForContext(ctx context.Context, start time.Time, header str
 	for {
 		repository := c.repo()
 		if repository == nil {
-			return initError(errors.NewErrConfigClosed())
+			return c.initError(errors.NewErrConfigClosed())
 		}
 		_, signal := c.context.channels()
 		if repository.featuresFor(header) || repository.featuresFor(c.context.activeHeader()) {
@@ -195,7 +196,7 @@ func (c *Config) waitForContext(ctx context.Context, start time.Time, header str
 		client := c.currentEdgeClient()
 		if client == nil || client.Stopped() {
 			if c.closed.Load() {
-				return initError(errors.NewErrConfigClosed())
+				return c.initError(errors.NewErrConfigClosed())
 			}
 			return general("can't be fetched: the source has stopped")
 		}
@@ -228,8 +229,16 @@ func (c *Config) gaveUpOnContext(repository *ClientFeatureHubRepository, err err
 
 // initError makes an Init error that can never be recovered from (the connection was stopped for good, or the
 // config is invalid or shut down) a PROVIDER_FATAL one:
-func initError(err error) error {
+func (c *Config) initError(err error) error {
 	var stopped *errors.ErrEdgeStopped
+	if goerrors.As(err, &stopped) && c.running.Load() {
+		// a running provider whose new connection was refused goes on serving the features it has, and OpenFeature would
+		// answer reads of a fatal one itself (the protocol's one_user_enforced.already_running)
+		return &providerInitError{
+			init:  &openfeature.ProviderInitError{ErrorCode: openfeature.GeneralCode, Message: err.Error()},
+			cause: err,
+		}
+	}
 	var badConfig *errors.ErrBadConfig
 	var closed *errors.ErrConfigClosed
 	if goerrors.As(err, &stopped) || goerrors.As(err, &badConfig) || goerrors.As(err, &closed) {
@@ -284,10 +293,10 @@ func (c *Config) waitForData(ctx context.Context, start time.Time) error {
 	}
 	for {
 		if c.closed.Load() {
-			return initError(errors.NewErrConfigClosed())
+			return c.initError(errors.NewErrConfigClosed())
 		}
 		if err := c.edgeStopped(); err != nil {
-			return initError(err)
+			return c.initError(err)
 		}
 		if client := c.currentEdgeClient(); client != nil {
 			if err := c.onlyRequestFailed(client); err != nil {
