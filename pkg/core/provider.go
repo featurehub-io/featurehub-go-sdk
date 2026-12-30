@@ -64,7 +64,7 @@ func (c *Config) Init(evaluationContext openfeature.EvaluationContext) error {
 //
 // It fails with a PROVIDER_FATAL error if FeatureHub stops the connection for good (e.g. the SDK key is rejected)
 // or the config is invalid or shut down (a new provider is then needed). If a new connection of a running provider is
-// stopped, the error is an ordinary one, and the features held go on being served. If the features just have not arrived in time,
+// stopped, or its new settings are invalid, the error is an ordinary one, and the features held go on being served. If the features just have not arrived in time,
 // or ctx is cancelled, it fails with an ordinary error, the connection carries on, and the provider emits PROVIDER_READY
 // when they do.
 func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeature.EvaluationContext) error {
@@ -231,15 +231,16 @@ func (c *Config) gaveUpOnContext(repository *ClientFeatureHubRepository, err err
 // config is invalid or shut down) a PROVIDER_FATAL one:
 func (c *Config) initError(err error) error {
 	var stopped *errors.ErrEdgeStopped
-	if goerrors.As(err, &stopped) && c.running.Load() {
-		// a running provider whose new connection was refused goes on serving the features it has, and OpenFeature would
-		// answer reads of a fatal one itself (the protocol's one_user_enforced.already_running)
+	var badConfig *errors.ErrBadConfig
+	if (goerrors.As(err, &stopped) || goerrors.As(err, &badConfig)) && c.running.Load() && !c.closed.Load() {
+		// a running provider whose new connection was refused, or can't be made with its new settings, goes on serving
+		// the features it has, and OpenFeature would answer reads of a fatal one itself (the protocol's
+		// one_user_enforced.already_running)
 		return &providerInitError{
 			init:  &openfeature.ProviderInitError{ErrorCode: openfeature.GeneralCode, Message: err.Error()},
 			cause: err,
 		}
 	}
-	var badConfig *errors.ErrBadConfig
 	var closed *errors.ErrConfigClosed
 	if goerrors.As(err, &stopped) || goerrors.As(err, &badConfig) || goerrors.As(err, &closed) {
 		return &providerInitError{

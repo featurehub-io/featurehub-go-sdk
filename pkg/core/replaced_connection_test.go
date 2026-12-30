@@ -118,6 +118,68 @@ func TestAStaleEventStillHeldIsDroppedWithItsConnection(t *testing.T) {
 	assert.Empty(t, drainEvents(config))
 }
 
+// ... nor is one that OpenFeature has not read yet, though what else it has not read is:
+func TestAStaleEventNotYetReadIsDroppedWithItsConnection(t *testing.T) {
+	var sources []*planSource
+	config := newReplaceableProvider(t, &sources)
+	time.Sleep(2 * afterInitDelay)
+	sources[0].repository.ProcessFeature(pastry(2, "changed"))
+	config.ReportStoppedFrom(sources[0].repository, errors.NewStopReason(errors.ErrServerRequestedStop, "status 236"), "stale", nil)
+	sources[0].repository.ProcessFeature(pastry(3, "changed again"))
+	require.Len(t, config.EventChannel(), 3)
+	config.ActiveRest(2 * time.Hour)
+	require.NoError(t, config.Init(openfeature.EvaluationContext{}))
+	events := drainEvents(config)
+	require.Len(t, events, 2)
+	for _, event := range events {
+		assert.Equal(t, openfeature.ProviderConfigChange, event.EventType)
+	}
+}
+
+// A listener told only after the connection has been replaced (here by the listener before it) is told nothing that is no
+// longer true:
+func TestAListenerIsNotToldOfAReplacedConnectionsEnd(t *testing.T) {
+	for name, reason := range map[string]error{"rejected": errors.ErrKeyRejected, "stale": errors.ErrServerRequestedStop} {
+		t.Run(name, func(t *testing.T) {
+			var sources []*planSource
+			config := newReplaceableProvider(t, &sources)
+			var told []string
+			listen := func(name string, then func()) {
+				config.AddConnectionEventListener(func(models.ConnectionEvent) {
+					told = append(told, name)
+					then()
+				})
+			}
+			listen("first", func() {
+				if len(sources) == 1 {
+					config.ActiveRest(2 * time.Hour)
+					assert.NoError(t, config.Init(openfeature.EvaluationContext{}))
+				}
+			})
+			listen("second", func() {})
+			config.ReportStoppedFrom(sources[0].repository, errors.NewStopReason(reason, "status"), "the old one", nil)
+			require.Len(t, sources, 2)
+			assert.Equal(t, []string{"first"}, told)
+
+			config.ReportStoppedFrom(sources[1].repository, errors.NewStopReason(reason, "status"), "its own", nil)
+			assert.Equal(t, []string{"first", "first", "second"}, told, "the new one's own end is told to both")
+		})
+	}
+}
+
+// newReplaceableProvider is an initialised provider whose edge clients have features at once, and are added to sources:
+func newReplaceableProvider(t *testing.T, sources *[]*planSource) *Config {
+	config := NewConfig("http://isaan.example", clientEvaluatedKey, func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+		source := &planSource{repository: repository}
+		*sources = append(*sources, source)
+		repository.ProcessFeatures([]*models.FeatureState{pastry(1, "value")})
+		return source, nil
+	}).ActiveRest(time.Hour)
+	t.Cleanup(config.Shutdown)
+	require.NoError(t, config.Init(openfeature.EvaluationContext{}))
+	return config
+}
+
 // Checking that a connection has not been replaced and applying what it brought are one step. The versions are all the same,
 // so whichever set is applied last is the one held: the new connection's.
 func TestReplacingAConnectionWhileItsFeaturesArrive(t *testing.T) {

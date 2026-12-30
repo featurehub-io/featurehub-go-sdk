@@ -13,6 +13,7 @@ import (
 type connectionEvents struct {
 	mu        sync.Mutex
 	happened  []models.ConnectionEvent // in the order they happened, each once
+	resets    int                      // counts the connections, to tell an event of one that has been replaced
 	listeners map[int]models.ConnectionEventListener
 	next      int
 }
@@ -34,6 +35,19 @@ func (e *connectionEvents) reset() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.happened = nil
+	e.resets++
+}
+
+// tell tells listener of an event of the connection that resets counted, unless that has been replaced since: a listener
+// told late (after another that made a new connection, say) is told nothing that is no longer true (the protocol's
+// transport.replaced_connection.nothing_from_the_old_one).
+func (r *ClientFeatureHubRepository) tell(listener models.ConnectionEventListener, event models.ConnectionEvent, resets int) {
+	r.connection.mu.Lock()
+	replaced := r.connection.resets != resets
+	r.connection.mu.Unlock()
+	if !replaced {
+		r.tellConnectionEvent(listener, event)
+	}
 }
 
 // markConnectionEvent records event, and returns the function that tells the listeners, which does nothing if it had
@@ -48,6 +62,7 @@ func (r *ClientFeatureHubRepository) markConnectionEvent(event models.Connection
 		}
 	}
 	e.happened = append(e.happened, event)
+	resets := e.resets
 	listeners := make([]models.ConnectionEventListener, 0, len(e.listeners))
 	for i := 0; i < e.next; i++ {
 		if listener, ok := e.listeners[i]; ok {
@@ -58,7 +73,7 @@ func (r *ClientFeatureHubRepository) markConnectionEvent(event models.Connection
 
 	return func() {
 		for _, listener := range listeners {
-			r.tellConnectionEvent(listener, event)
+			r.tell(listener, event, resets)
 		}
 	}
 }
@@ -96,6 +111,7 @@ func (r *ClientFeatureHubRepository) AddConnectionEventListener(listener models.
 	id := e.next
 	e.next++
 	e.listeners[id] = listener
+	resets := e.resets
 	var past []models.ConnectionEvent
 	for _, event := range []models.ConnectionEvent{models.ConnectionFailed, models.EnvironmentStale} {
 		for _, happened := range e.happened {
@@ -107,7 +123,7 @@ func (r *ClientFeatureHubRepository) AddConnectionEventListener(listener models.
 	e.mu.Unlock()
 
 	for _, event := range past {
-		r.tellConnectionEvent(listener, event)
+		r.tell(listener, event, resets)
 	}
 	return func() {
 		e.mu.Lock()

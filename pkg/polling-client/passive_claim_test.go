@@ -1,0 +1,59 @@
+package pollingclient
+
+import (
+	"testing"
+	"time"
+
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
+	"github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// readAfterPoll is a polling service with a flag read (which polls, with passive polling) at the moment a request has
+// finished, but the client has not yet heard of it:
+type readAfterPoll struct {
+	*PollingBase
+	read func()
+}
+
+func (p *readAfterPoll) PollAfter(seen int) (bool, error) {
+	made, err := p.PollingBase.PollAfter(seen)
+	if made && p.read != nil {
+		p.read()
+	}
+	return made, err
+}
+
+// With passive polling, a read just as a request finishes makes no other: neither when starting, nor when the plan changes
+// with the interval passed.
+func TestAReadAsAPassiveRequestFinishesMakesNoOther(t *testing.T) {
+	for _, interval := range []time.Duration{0, 300 * time.Millisecond} {
+		t.Run(interval.String(), func(t *testing.T) {
+			var polling *readAfterPoll
+			original := PollingServiceProvider
+			t.Cleanup(func() { PollingServiceProvider = original })
+			PollingServiceProvider = func(url string, frequency time.Duration, timeout time.Duration, callback FeaturesFunc, logger *logrus.Logger) PollingService {
+				polling = &readAfterPoll{PollingBase: original(url, frequency, timeout, callback, logger).(*PollingBase)}
+				return polling
+			}
+			server := &contextServer{}
+			provider := providerFor(t, server.start(t).URL).PassiveRest(interval)
+			client, err := NewPollingClient(provider, core.NewClientFeatureHubRepository(provider.Logger))
+			require.NoError(t, err)
+			t.Cleanup(client.Close)
+			polling.read = func() {
+				_ = client.Poll()
+				time.Sleep(50 * time.Millisecond)
+			}
+			client.polling.AttributeHeader(freeHeader)
+			client.Connect()
+			time.Sleep(150 * time.Millisecond)
+			assert.Len(t, server.seen(), 1, "starting")
+			time.Sleep(interval)
+			client.ContextChange(paidHeader)
+			time.Sleep(150 * time.Millisecond)
+			assert.Len(t, server.seen(), 2, "changing the plan")
+		})
+	}
+}

@@ -119,6 +119,13 @@ func URL(raw string) string {
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return "(an invalid URL)"
 	}
+	// a host name has no % in it, so this is more likely a password. (An IPv6 address can have one, before its zone.)
+	_, address, _ := strings.Cut(raw, "://")
+	host, _, _ := strings.Cut(address, "/")
+	host = host[strings.LastIndex(host, "@")+1:]
+	if strings.Contains(host, "%") && !strings.HasPrefix(host, "[") {
+		return "(an invalid URL)"
+	}
 	return parsed.Scheme + "://" + parsed.Host
 }
 

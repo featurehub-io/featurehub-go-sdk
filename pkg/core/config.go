@@ -514,9 +514,20 @@ func (c *Config) newConnection(repository *ClientFeatureHubRepository) int {
 	c.failed.Store(false)
 	c.eventsMu.Lock()
 	c.stale = nil
-	c.heldEvents = slices.DeleteFunc(c.heldEvents, func(event openfeature.Event) bool {
-		return event.EventType == openfeature.ProviderStale
-	})
+	ofItsEnd := func(event openfeature.Event) bool {
+		return event.EventType == openfeature.ProviderStale || event.EventType == openfeature.ProviderError
+	}
+	c.heldEvents = slices.DeleteFunc(c.heldEvents, ofItsEnd)
+	// ... nor what OpenFeature has not read yet. (Every event is sent under eventsMu, so there is room to put the others back.)
+	for range len(c.events) {
+		select {
+		case event := <-c.events:
+			if !ofItsEnd(event) {
+				c.events <- event
+			}
+		default:
+		}
+	}
 	c.eventsMu.Unlock()
 	repository.connection.reset()
 	return repository.newConnection()
