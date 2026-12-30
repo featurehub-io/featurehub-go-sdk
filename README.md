@@ -96,7 +96,8 @@ import (
 
 `WithLogLevel` sets how much the SDK logs (`Info` by default), and `provider.Logger` is the `logrus` logger it logs to. No
 log line, error or event has an SDK key in it, nor the query, user or password of a URL: errors from the network say what
-went wrong, but not where.
+went wrong, but not where. The one exception is a mistyped URL with no host name, `http://user:12345/path`: a password that
+is only digits can't be told from a port there, and ports are logged.
 
 This doesn't cover what your own code, or Go's, writes. An `http.Client` you give the SDK (for snapshots or updates), and
 whatever you replace `http.DefaultTransport` with, see each request's whole URL, with the SDK key in it, and its headers,

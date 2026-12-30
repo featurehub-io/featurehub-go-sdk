@@ -40,6 +40,15 @@ func TestURL(t *testing.T) {
 		"https://isaan.example:8080":                                 "https://isaan.example:8080",
 		"isaan.example/hunter2":                                      "(an invalid URL)",
 		"http://isaan.example:hunter2/":                              "(an invalid URL)",
+		"http://kwong:1/hunter2@isaan.example/a?token=hunter2":       "http://kwong:1",
+		"http://kwong:1/hunter2%40isaan.example":                     "http://kwong:1",
+		"http://kwong:1/hun?ter2@isaan.example":                      "http://kwong:1",
+		"http://kwong:1/hun#ter2@isaan.example":                      "http://kwong:1",
+		"HTTPS://isaan.example/a":                                    "https://isaan.example/a",
+		"kwong://hunter2/a":                                          "(an invalid URL)",
+		"http:/kwong:hunter2@isaan.example":                          "(an invalid URL)",
+		"http:kwong:hunter2@isaan.example":                           "(an invalid URL)",
+		"kwong:hunter2":                                              "(an invalid URL)",
 	} {
 		assert.Equal(t, want, URL(raw))
 	}

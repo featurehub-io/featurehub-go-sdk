@@ -52,6 +52,36 @@ func TestInitialisingARunningProviderMakesNoRequest(t *testing.T) {
 	})
 }
 
+// With passive polling, and the interval passed, the read after a plan change makes one request, never one for the old plan
+// too. Many providers at once, each for its own one user, as a second request would be a matter of timing.
+func TestAPlanChangeWithAPollDueMakesOneRequest(t *testing.T) {
+	const interval = time.Second
+	for name, newConfig := range map[string]func(url string) *core.Config{
+		"polling": func(url string) *core.Config { return New(url, "default/env/key") },
+		"snapshot": func(url string) *core.Config {
+			return NewSnapshot(core.SnapshotOptions{URL: url + "/snapshot", SendContext: true})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var all sync.WaitGroup
+			for range 40 {
+				server := newPlanServer(t, nil)
+				config := newConfig(server.URL).PassiveRest(interval)
+				t.Cleanup(config.Shutdown)
+				config.WithWaitForData(5 * time.Second)
+				require.NoError(t, config.Init(onPlan("free")))
+				all.Go(func() {
+					time.Sleep(interval + 100*time.Millisecond)
+					assert.Equal(t, dessertOf("paid"), dessert(config, t, "paid").Value)
+					time.Sleep(200 * time.Millisecond)
+					assert.Equal(t, map[string]int{"free": 1, "paid": 1}, server.counts())
+				})
+			}
+			all.Wait()
+		})
+	}
+}
+
 // ... nor with a client-evaluated key, or a snapshot that isn't sent the context, whatever context is given.
 func TestInitialisingARunningClientEvaluatedProviderMakesNoRequest(t *testing.T) {
 	for name, newConfig := range map[string]func(url string) *core.Config{
@@ -144,7 +174,9 @@ func everythingIn(value reflect.Value, seen map[uintptr]bool, out *strings.Build
 // the errors the application is given, written out in full, nor the log has the API key, or the URL's query or password.
 func TestAHostThatIsNotAURLIsNotRepeated(t *testing.T) {
 	for _, host := range []string{"http://kwong:hunter2@bad host", "http://[::1?token=hunter2", "http://isaan/%zz?token=hunter2", "kwong:hunter2@isaan", "http://isaan:hunter2",
-		"isaan.example/?token=hunter2", "kwong:hunter2@isaan.example:8085/features?token=hunter2", "http://kwong:hunter2/features"} {
+		"isaan.example/?token=hunter2", "kwong:hunter2@isaan.example:8085/features?token=hunter2", "http://kwong:hunter2/features",
+		"kwong:hunter2/path", "kwong:hunter2", "http://127.0.0.1:1/hunter2@isaan.example", "http:/kwong:hunter2@isaan.example", "http:kwong:hunter2@isaan.example",
+		"kwong://hunter2/path"} {
 		for name, newConfig := range map[string]func() *core.Config{
 			"streaming":       func() *core.Config { return New(host, "default/env/hunter2*key") },
 			"active polling":  func() *core.Config { return New(host, "default/env/hunter2").ActiveRest(time.Hour) },

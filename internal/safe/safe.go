@@ -109,12 +109,20 @@ func Status(status int) string {
 }
 
 // URL is a server's address without its query, fragment, user and password. Only for a URL with no API key in its path.
+// If there is an @ after the host, it is only the scheme, host and port: in http://kwong:1/rest@isaan.example the password
+// is 1/rest, most of which looks like the path. (In http://kwong:12345/path, with no host name, a password that is only
+// digits can't be told from a port: a known limit of the protocol's.)
 func URL(raw string) string {
-	raw, _, _ = strings.Cut(raw, "#")
-	raw, _, _ = strings.Cut(raw, "?")
-	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+	address := raw
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		address = raw[:i]
+	}
+	parsed, err := url.Parse(address)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return "(an invalid URL)"
+	}
+	if strings.Contains(parsed.Path, "@") || strings.Contains(raw[len(address):], "@") {
+		return parsed.Scheme + "://" + parsed.Host
 	}
 	parsed.User = nil
 	return parsed.String()
