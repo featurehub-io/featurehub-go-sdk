@@ -21,6 +21,7 @@ const DefaultContextChangeWait = 10 * time.Second
 // holds one context's features (the protocol's providers.context_change.single_context).
 type singleContext struct {
 	active atomic.Pointer[string] // the x-featurehub header of the active context (nil: none yet)
+	asked  atomic.Bool            // a resolution made it the active one, rather than an Init
 
 	mu     sync.Mutex    // guards turn and signal
 	turn   chan struct{} // holds a token while a resolution changes the context or waits for its features
@@ -149,7 +150,7 @@ func (c *Config) contextWait() time.Duration {
 // say this of (ProcessFeatures) are taken to be the active context's.
 func (c *Config) awaitContext(ctx context.Context, repository *ClientFeatureHubRepository, sent *sentContext) (*featureSet, *resolution) {
 	header := sent.header
-	if set := repository.setFor(header); set != nil && c.context.activeHeader() == header {
+	if set := repository.setFor(header); set != nil && repository.IsReady() && c.context.activeHeader() == header {
 		return set, nil
 	}
 
@@ -173,11 +174,15 @@ func (c *Config) awaitContext(ctx context.Context, repository *ClientFeatureHubR
 		if c.closed.Load() {
 			return nil, notReadyForContext(shutDownMessage)
 		}
-		if set := repository.setFor(header); set != nil {
+		if set := repository.setFor(header); set != nil && repository.IsReady() {
 			return set, nil
 		}
 		if c.context.activeHeader() != header {
 			return nil, notReadyForContext("another context has replaced it")
+		}
+		if c.failed.Load() {
+			r := failure(openfeature.NewProviderFatalResolutionError(rejectedMessage), nil)
+			return nil, &r
 		}
 		if stopped {
 			r := failure(openfeature.NewProviderNotReadyResolutionError(
@@ -211,6 +216,7 @@ func (c *Config) changeContext(sent *sentContext) (interfaces.EdgeClient, bool) 
 		return c.client, stopped
 	}
 	c.setActiveContext(sent)
+	c.context.asked.Store(true)
 	if !stopped {
 		c.client.ContextChange(sent.header)
 	}

@@ -322,6 +322,7 @@ The provider emits OpenFeature events, which you can handle with `openfeature.Ad
 | `PROVIDER_CONFIGURATION_CHANGED` | features have changed; `FlagChanges` has their keys (new, deleted, renamed - both keys - or with another version, value, lock, strategy or type). The values another evaluation context gets from the server are not a change |
 | `PROVIDER_STALE` | the server asked the provider to stop (an `edge.stale` config event when streaming, a `236` status when polling), or the connection stopped for good after the first features arrived (see below): the features already received are still served, but will not be updated |
 | `PROVIDER_ERROR` (code `PROVIDER_FATAL`) | FeatureHub rejected the provider before it got any features (see below); the provider is in OpenFeature's `FATAL` state |
+| `PROVIDER_ERROR` (code `GENERAL`) | the connection of such a provider has been replaced by a new one, which has no features yet; the provider is in OpenFeature's `ERROR` state until they arrive (`PROVIDER_READY`) or FeatureHub rejects that one too |
 
 ```go
 	onChange := func(details openfeature.EventDetails) {

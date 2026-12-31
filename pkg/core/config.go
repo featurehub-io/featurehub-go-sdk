@@ -412,9 +412,12 @@ func (c *Config) stopError(client interfaces.EdgeClient) error {
 // one. It returns ErrEdgeStopped if the client has stopped for good, ErrAnotherUser for a context that is not the
 // user's, and ErrConfigClosed if the config is shut down meanwhile:
 func (c *Config) connect(sent *sentContext) error {
-	client, err := c.edgeClientFor(sent)
+	client, connection, err := c.edgeClientFor(sent)
 	if client == nil || err != nil {
 		return err
+	}
+	if repository := c.repo(); repository != nil && !repository.isConnection(connection) {
+		return nil // it was replaced as it was made, and has been closed
 	}
 
 	// Connect runs without edgeMu, as it can wait for data. Another goroutine (e.g. OpenFeature replacing the
@@ -432,15 +435,15 @@ func (c *Config) connect(sent *sentContext) error {
 	return nil
 }
 
-// edgeClientFor returns a new edge client that needs connecting, or nil if there is already a client (which is
+// edgeClientFor returns a new edge client that needs connecting (and its connection), or nil if there is already a client (which is
 // sent the context). It returns ErrEdgeStopped if the client has stopped. Streaming(), ActiveRest() and
 // PassiveRest() discard the client, so the next connect makes a new one:
-func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, error) {
+func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, int, error) {
 	c.edgeMu.Lock()
 	defer c.edgeMu.Unlock()
 
 	if c.closed.Load() {
-		return nil, errors.NewErrConfigClosed()
+		return nil, 0, errors.NewErrConfigClosed()
 	}
 	if sent != nil {
 		// a context with no user key is nobody's while the user isn't known (it doesn't say who the user is), and another
@@ -454,7 +457,7 @@ func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, error)
 			sent = &sentContext{header: c.context.activeHeader(), attributes: c.ContextAttributes(), user: *user}
 		}
 		if (sent.user != "" || c.user.Load() != nil) && !c.isUser(sent.user) {
-			return nil, errors.ErrAnotherUser
+			return nil, 0, errors.ErrAnotherUser
 		}
 		c.initialised = true
 		if sent.header == "" {
@@ -462,40 +465,69 @@ func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, error)
 			sent = &sentContext{header: c.context.activeHeader(), attributes: c.ContextAttributes()}
 		}
 		c.setActiveContext(sent)
+		c.context.asked.Store(false)
 	}
 
 	// An existing edge client is already connected, so it is not connected again. One that has stopped for good
 	// stays stopped: an error, unless the server told it to stop after it had the features (stale):
 	if c.client != nil {
 		if c.client.Stopped() {
-			return nil, c.stopError(c.client)
+			return nil, 0, c.stopError(c.client)
 		}
 		if sent != nil {
 			c.client.ContextChange(sent.header)
 		}
-		return nil, nil
+		return nil, 0, nil
 	}
 
 	// closed was checked under edgeMu, which Close needs, so the repository is never nil here
 	repository := c.repo()
 	connection, undo := c.newConnection(repository)
 	client, err := c.EdgeProvider(c, &connectionRepository{ClientFeatureHubRepository: repository, connection: connection})
+	if err == nil && client == nil {
+		err = errors.NewErrBadConfig("the edge provider returned no edge client")
+	}
 	if err != nil {
 		undo()
-		return nil, err
+		return nil, 0, err
 	}
 	c.client = client
 
 	// the client may be stopped before it connects (e.g. the server rejected the SDK key on the first request, or
 	// answered with a 236 and the features)
 	if client.Stopped() {
-		return nil, c.stopError(client)
+		return nil, 0, c.stopError(client)
 	}
+
+	c.noLongerFatal()
 
 	if sent != nil {
 		client.ContextChange(sent.header)
 	}
-	return client, nil
+	return client, connection, nil
+}
+
+// noLongerFatal reports an ordinary error for a provider that was fatal, as its connection was rejected before it had any
+// features, once that connection has been replaced: OpenFeature gives a fatal provider no evaluations, and with passive polling
+// only an evaluation asks again once a request has failed (the protocol's transport.replaced_connection.starts_afresh). It is
+// told at once, even while an Init runs: if OpenFeature reads it after it has recorded that Init's success, the READY that
+// contextFeatures sends for the replacement follows it.
+func (c *Config) noLongerFatal() {
+	c.stopMu.Lock()
+	defer c.stopMu.Unlock()
+	c.eventsMu.Lock()
+	defer c.eventsMu.Unlock()
+	// (not if the new connection has already ended, or brought its features)
+	if c.replacedEnd == nil || c.replacedEnd.EventType != openfeature.ProviderError {
+		return
+	}
+	c.send(openfeature.Event{
+		EventType: openfeature.ProviderError,
+		ProviderEventDetails: openfeature.ProviderEventDetails{
+			Message:   "The connection that was rejected has been replaced, and the new one has no features yet",
+			ErrorCode: openfeature.GeneralCode,
+		},
+	})
 }
 
 // runningClient is the edge client if the provider is running: an Init has succeeded, or the features it gave up waiting for
@@ -529,6 +561,7 @@ func (c *Config) newConnection(repository *ClientFeatureHubRepository) (connecti
 		c.replacedEnd = &openfeature.Event{EventType: openfeature.ProviderError}
 	}
 	c.stale = nil
+	replacing, wasReady := c.replacedEnd, repository.IsReady()
 	// If Init has given up waiting for this connection to be made, nothing would say again that the provider is STALE, so what
 	// says so is kept.
 	initialising := c.initsRunning > 0
@@ -565,9 +598,24 @@ func (c *Config) newConnection(repository *ClientFeatureHubRepository) (connecti
 		c.failed.Store(failed)
 		c.eventsMu.Lock()
 		defer c.eventsMu.Unlock()
+		announced := replacing != nil && c.replacedEnd == nil
 		c.stale, c.replacedEnd = stale, replacedEnd
+		// it may have brought features before it failed, but nothing will bring those up to date
+		c.dropHeldReady()
 		for _, event := range dropped {
 			c.sendAfterInit(event) // (Init may have given up waiting, long ago)
+		}
+		switch {
+		case repository.IsReady() && stale == nil && (failed || !wasReady):
+			c.failed.Store(false)
+			c.replacedEnd = nil
+			c.stale = &openfeature.Event{
+				EventType:            openfeature.ProviderStale,
+				ProviderEventDetails: openfeature.ProviderEventDetails{Message: "The connection that brought these features could not be made, so they will not be updated"},
+			}
+			c.sendAfterInit(*c.stale)
+		case announced && replacing.EventType == openfeature.ProviderStale && !slices.ContainsFunc(dropped, isStale):
+			c.sendAfterInit(*replacing)
 		}
 	}
 }
@@ -699,9 +747,17 @@ func (c *Config) reportStopped(from *contextReceiver, reason error, message stri
 	}
 
 	repository := c.repo()
-	// the connection's listeners are told last, without the lock, so they may call the config
+	// the connection's listeners are told last, without the lock, so they may call the config: on another goroutine if edgeMu
+	// is held, as it is by the caller of an edge client that fails while it is being made, or told the context
 	tell := func() {}
-	defer func() { tell() }()
+	defer func() {
+		if c.edgeMu.TryLock() {
+			c.edgeMu.Unlock()
+			tell()
+			return
+		}
+		go tell()
+	}()
 	c.stopMu.Lock()
 	defer c.stopMu.Unlock()
 	if from != nil && !from.Current() {
@@ -735,6 +791,8 @@ func (c *Config) reportStopped(from *contextReceiver, reason error, message stri
 		// has said so since the last Init (see initStarted), so it doesn't again
 		stillStale := c.replacedEnd != nil && c.replacedEnd.EventType == openfeature.ProviderStale && c.initsRunning == 0
 		c.stale, c.replacedEnd = &event, nil
+		// a READY still held is no longer so
+		c.dropHeldReady()
 		if !stillStale {
 			c.sendAfterInit(event)
 		}

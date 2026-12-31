@@ -587,10 +587,24 @@ func TestFatalErrorReportedWhileTheClientIsMade(t *testing.T) {
 	assert.Equal(t, openfeature.ProviderFatalCode, event.ErrorCode)
 }
 
+// answeringEdgeClient has the features of each context it is told of at once. (An Init can change the context just before
+// another finds the provider running, and waits for its features.)
+type answeringEdgeClient struct {
+	*mockEdgeClient
+	repository interfaces.InternalRepository
+}
+
+func (c *answeringEdgeClient) ContextChange(header string) {
+	c.mockEdgeClient.ContextChange(header)
+	interfaces.ProcessFeaturesFor(c.repository, header, []*models.FeatureState{pastry(1, "value")})
+}
+
 // Inits at the same moment make one connection. (Those that find the provider running change nothing.)
 func TestConcurrentInitsConnectOnce(t *testing.T) {
 	mockClient := &mockEdgeClient{}
-	config := NewConfig("http://localhost", "default/env/key", newReadyMockEdgeProvider(mockClient)).ActiveRest(0)
+	config := NewConfig("http://localhost", "default/env/key", func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+		return &answeringEdgeClient{mockEdgeClient: mockClient, repository: repository}, nil
+	}).ActiveRest(0)
 
 	var wg sync.WaitGroup
 	errs := make(chan error, 20)

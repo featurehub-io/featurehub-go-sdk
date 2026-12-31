@@ -369,19 +369,15 @@ func (c *Config) featuresReady() {
 	}
 	c.readyMu.Unlock()
 
-	if announce {
-		c.emitReady()
+	c.eventsMu.Lock()
+	defer c.eventsMu.Unlock()
+	if announce && c.replacedEnd == nil { // (otherwise contextFeatures, called next, knows whose features they are)
+		c.sendReady()
 	}
 }
 
-// emitReady emits PROVIDER_READY, which is also the news that a connection replacing a stopped one has its features:
-func (c *Config) emitReady() {
-	c.eventsMu.Lock()
-	defer c.eventsMu.Unlock()
-	c.sendReady()
-}
-
-// sendReady is emitReady. eventsMu must be held, so that a connection that stops meanwhile is reported after it, or, if it was
+// sendReady emits PROVIDER_READY, which is also the news that a connection replacing a stopped one has its features.
+// eventsMu must be held, so that a connection that stops meanwhile is reported after it, or, if it was
 // before it, isn't followed by READY:
 func (c *Config) sendReady() {
 	c.replacedEnd = nil
@@ -392,6 +388,13 @@ func (c *Config) sendReady() {
 		EventType:            openfeature.ProviderReady,
 		ProviderEventDetails: openfeature.ProviderEventDetails{Message: "FeatureHub features have arrived"},
 	})
+}
+
+func isStale(event openfeature.Event) bool { return event.EventType == openfeature.ProviderStale }
+
+// dropHeldReady drops a PROVIDER_READY held until after Init, as it is no longer so. eventsMu must be held:
+func (c *Config) dropHeldReady() {
+	c.heldEvents = slices.DeleteFunc(c.heldEvents, func(held openfeature.Event) bool { return held.EventType == openfeature.ProviderReady })
 }
 
 // contextFeatures is called (by the repository) when a full set of features has arrived. It wakes whatever waits for a
@@ -407,7 +410,11 @@ func (c *Config) contextFeatures(connection int) {
 	}
 	c.readyMu.Unlock()
 	c.eventsMu.Lock()
-	if announce || c.replacedEnd != nil && (connection == 0 || connection == c.replacedBy) {
+	if c.replacedEnd != nil {
+		// whatever Init gave up waiting for, only the replacement's own features make the provider READY
+		announce = connection == 0 || connection == c.replacedBy
+	}
+	if announce {
 		c.sendReady()
 	}
 	c.eventsMu.Unlock()
@@ -513,7 +520,6 @@ func (c *Config) initStarted() func() {
 		if !staleAlready || stale == nil {
 			stale = c.replacedEnd
 		}
-		isStale := func(event openfeature.Event) bool { return event.EventType == openfeature.ProviderStale }
 		if stale != nil && isStale(*stale) && !slices.ContainsFunc(c.heldEvents, isStale) {
 			c.hold(*stale)
 		}
@@ -678,12 +684,19 @@ func (c *Config) resolve(ctx context.Context, flag string, flatCtx openfeature.F
 	case repository == nil:
 		return failure(openfeature.NewProviderFatalResolutionError(shutDownMessage), nil)
 	case c.failed.Load():
-		return failure(openfeature.NewProviderFatalResolutionError("FeatureHub rejected this API key, or the environment no longer exists."), nil)
+		return failure(openfeature.NewProviderFatalResolutionError(rejectedMessage), nil)
 	case !repository.IsReady():
-		// even a resolution that fails says who the user is, once the provider has been given a context to start with
+		// Even a resolution that fails says who the user is, once the provider has been given a context to start with. One with
+		// a changed context asks for its features, below, and waits for them, as any after it for that context does. (The first
+		// context's Init has waited for.)
 		if !c.ClientEvaluated() && c.context.active.Load() != nil {
-			if fhContext, err := mapEvaluationContext("", flatCtx); err == nil && !c.isUser(fhContext.Userkey) {
-				return anotherUser()
+			if fhContext, err := mapEvaluationContext("", flatCtx); err == nil {
+				if !c.isUser(fhContext.Userkey) {
+					return anotherUser()
+				}
+				if c.context.asked.Load() || newSentContext(fhContext).header != c.context.activeHeader() {
+					break
+				}
 			}
 		}
 		c.pollIfPassive()
@@ -753,6 +766,9 @@ func (c *Config) resolve(ctx context.Context, flag string, flatCtx openfeature.F
 	}
 	return resolved(value, strategyID, false, feature)
 }
+
+// rejectedMessage is the error of an evaluation once FeatureHub has rejected the provider before it had features:
+const rejectedMessage = "FeatureHub rejected this API key, or the environment no longer exists."
 
 // shutDownMessage is the error of everything asked of a provider that has been shut down:
 const shutDownMessage = "the FeatureHub provider has been shut down: create a new provider"

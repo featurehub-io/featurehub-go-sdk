@@ -1,6 +1,7 @@
 package pollingclient
 
 import (
+	"net/http"
 	"testing"
 	"time"
 
@@ -61,14 +62,27 @@ func TestAReadAsAPassiveRequestFinishesMakesNoOther(t *testing.T) {
 // The first Connect after a read has already asked makes no request, so the features are no fresher for it: the next read once
 // the interval has passed since that request still makes one.
 func TestConnectingAfterAPassiveRequestDoesNotPutOffTheNext(t *testing.T) {
-	server := &contextServer{}
+	answer := make(chan struct{})
+	server := &contextServer{answer: func(n int, _ http.ResponseWriter, _ *http.Request) bool {
+		if n == 1 {
+			<-answer
+		}
+		return false
+	}}
 	provider := providerFor(t, server.start(t).URL).PassiveRest(time.Hour)
 	client, err := NewPollingClient(provider, core.NewClientFeatureHubRepository(provider.Logger))
 	require.NoError(t, err)
 	t.Cleanup(client.Close)
+	expires := func() time.Time {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		return client.whenPollingCacheExpires
+	}
 	require.NoError(t, client.Poll())
-	require.Eventually(t, func() bool { return client.finishedPolls() == 1 && !client.polling.Busy() }, 2*time.Second, time.Millisecond)
-	time.Sleep(50 * time.Millisecond) // for the client to have set the expiry
+	claimed := expires()
+	close(answer)
+	// the last thing the request does is to set the expiry again
+	require.Eventually(t, func() bool { return !expires().Equal(claimed) }, 2*time.Second, time.Millisecond)
 	client.mu.Lock()
 	client.whenPollingCacheExpires = time.Now().Add(-time.Millisecond) // the interval has passed
 	client.mu.Unlock()

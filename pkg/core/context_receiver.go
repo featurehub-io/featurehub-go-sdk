@@ -74,6 +74,13 @@ func (r *ClientFeatureHubRepository) newConnection() int {
 	return r.connections
 }
 
+// isConnection reports whether connection is the last edge client's, which has not been replaced or closed:
+func (r *ClientFeatureHubRepository) isConnection(connection int) bool {
+	r.featuresMutex.Lock()
+	defer r.featuresMutex.Unlock()
+	return r.connections == connection
+}
+
 // connectionRepository is the repository as one edge client is given it: once the edge client has been replaced, or
 // closed by the config, it ignores whatever comes. (An edge client can't check that it is closed and apply its features in
 // one step.)
