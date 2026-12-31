@@ -874,3 +874,10 @@ func TestPollingIntervalMinimum(t *testing.T) {
 	t.Setenv(EnvConnectInterval, "1s")
 	assert.Error(t, newConfig().Validate(), "the environment variable is checked too")
 }
+
+// currentEdgeClient is the edge client, or nil if there is none:
+func (c *Config) currentEdgeClient() interfaces.EdgeClient {
+	c.edgeMu.Lock()
+	defer c.edgeMu.Unlock()
+	return c.client
+}

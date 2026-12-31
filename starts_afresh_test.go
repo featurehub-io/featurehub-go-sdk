@@ -43,7 +43,7 @@ func TestAConnectionThatReplacesAStoppedOneStartsAfresh(t *testing.T) {
 				answer.Store(int64(status))
 				becomes(openfeature.StaleState)
 				require.True(t, config.ConnectionFailed() || config.EnvironmentStale())
-				require.EqualValues(t, 1, told.Load())
+				require.Eventually(t, func() bool { return told.Load() == 1 }, time.Second, time.Millisecond)
 				held = dessert(config, t, "free").Value // (the 236 has features of its own)
 
 				// closing the old connection clears nothing
@@ -73,7 +73,7 @@ func TestAConnectionThatReplacesAStoppedOneStartsAfresh(t *testing.T) {
 				dessert(config, t, "free")
 				becomes(openfeature.StaleState)
 				assert.True(t, config.ConnectionFailed())
-				assert.EqualValues(t, 2, told.Load())
+				require.Eventually(t, func() bool { return told.Load() == 2 }, time.Second, time.Millisecond)
 			})
 		}
 	}

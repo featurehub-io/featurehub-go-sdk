@@ -91,7 +91,7 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 	}
 	// a provider that is running (and now registered for another domain, say) carries on as it is, with no request: the
 	// next evaluation with the user's changed attributes makes it (the protocol's one_user_enforced.already_running)
-	if c.runningClient() != nil {
+	if c.isRunning(ctx, start) {
 		if sent != nil && sent.user != "" && !c.isUser(sent.user) {
 			return c.initError(errors.ErrAnotherUser)
 		}
@@ -194,15 +194,16 @@ func (c *Config) waitForContext(ctx context.Context, start time.Time, header str
 		if repository.featuresFor(header) || repository.featuresFor(c.context.activeHeader()) {
 			return nil
 		}
-		client := c.currentEdgeClient()
-		if client == nil || client.Stopped() {
-			if c.closed.Load() {
-				return c.initError(errors.NewErrConfigClosed())
+		if client, known := c.tryEdgeClient(); known {
+			if client == nil || client.Stopped() {
+				if c.closed.Load() {
+					return c.initError(errors.NewErrConfigClosed())
+				}
+				return general("can't be fetched: the source has stopped")
 			}
-			return general("can't be fetched: the source has stopped")
-		}
-		if err := c.onlyRequestFailed(client); err != nil {
-			return c.gaveUpOnContext(repository, general("did not arrive: "+err.Error()))
+			if err := c.onlyRequestFailed(client); err != nil {
+				return c.gaveUpOnContext(repository, general("did not arrive: "+err.Error()))
+			}
 		}
 		c.pollIfPassive()
 		select {
@@ -297,10 +298,19 @@ func (c *Config) waitForData(ctx context.Context, start time.Time) error {
 		if c.closed.Load() {
 			return c.initError(errors.NewErrConfigClosed())
 		}
-		if err := c.edgeStopped(); err != nil {
-			return c.initError(err)
-		}
-		if client := c.currentEdgeClient(); client != nil {
+		if client, known := c.tryEdgeClient(); known {
+			if client == nil {
+				if c.closed.Load() {
+					return c.initError(errors.NewErrConfigClosed())
+				}
+				// its connection was closed, and only another Init makes a new one
+				return c.gaveUp(generalError(errors.NewErrEdgeStopped(errors.ErrClientClosed)))
+			}
+			if client.Stopped() {
+				if err := c.stopError(client); err != nil {
+					return c.initError(err)
+				}
+			}
 			if err := c.onlyRequestFailed(client); err != nil {
 				return c.gaveUp(generalError(err))
 			}
@@ -402,6 +412,7 @@ func (c *Config) dropHeldReady() {
 // connection that replaced one that had stopped for good (the protocol's transport.replaced_connection.starts_afresh).
 // connection is the one they came from (0 if it isn't known), as news of an earlier one's can be late:
 func (c *Config) contextFeatures(connection int) {
+	c.answeredBy.Store(int64(connection))
 	c.readyMu.Lock()
 	announce := false
 	if repository := c.repo(); c.announceContext && repository != nil && repository.featuresFor(c.context.activeHeader()) {
@@ -468,16 +479,6 @@ func (c *Config) send(event openfeature.Event) {
 			c.Logger.WithField("event", event.EventType).Warn("provider event dropped, as OpenFeature is not reading them")
 		}
 	}
-}
-
-// edgeStopped returns the error for an edge client that has stopped for good (see stopError), or nil:
-func (c *Config) edgeStopped() error {
-	c.edgeMu.Lock()
-	defer c.edgeMu.Unlock()
-	if c.client != nil && c.client.Stopped() {
-		return c.stopError(c.client)
-	}
-	return nil
 }
 
 // afterInitDelay is how long after Init returns an event that changes the provider's state is held: OpenFeature records

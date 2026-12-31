@@ -1,6 +1,7 @@
 package core
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -78,8 +79,8 @@ func TestALateStopOfAReplacedConnectionIsIgnored(t *testing.T) {
 				}).ActiveRest(time.Hour)
 				t.Cleanup(config.Shutdown)
 				config.WithWaitForData(20 * time.Millisecond)
-				var told []models.ConnectionEvent
-				config.AddConnectionEventListener(func(event models.ConnectionEvent) { told = append(told, event) })
+				var told atomic.Int64
+				config.AddConnectionEventListener(func(models.ConnectionEvent) { told.Add(1) })
 				_ = config.Init(openfeature.EvaluationContext{})
 				config.ActiveRest(2 * time.Hour)
 				_ = config.Init(openfeature.EvaluationContext{})
@@ -88,14 +89,14 @@ func TestALateStopOfAReplacedConnectionIsIgnored(t *testing.T) {
 				config.ReportStoppedFrom(sources[0].repository, errors.NewStopReason(reason, "status"), "late", nil)
 				time.Sleep(2 * afterInitDelay)
 				assert.Empty(t, drainEvents(config))
-				assert.Empty(t, told)
+				assert.Zero(t, told.Load())
 				assert.False(t, config.ConnectionFailed())
 				assert.False(t, config.EnvironmentStale())
 				sources[1].repository.ProcessFeatures([]*models.FeatureState{pastry(2, "new")})
 				assert.Equal(t, "new", config.StringEvaluation(t.Context(), "pastry", "none", nil).Value)
 
 				config.ReportStoppedFrom(sources[1].repository, errors.NewStopReason(reason, "status"), "its own", nil)
-				assert.Len(t, told, 1, "the new one's own end counts")
+				assert.Eventually(t, func() bool { return told.Load() == 1 }, time.Second, time.Millisecond, "the new one's own end counts")
 			})
 		}
 	}
@@ -146,10 +147,15 @@ func TestAListenerIsNotToldOfAReplacedConnectionsEnd(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var sources []*planSource
 			config := newReplaceableProvider(t, &sources)
+			var mu sync.Mutex
 			var told []string
+			names := func() []string { mu.Lock(); defer mu.Unlock(); return slices.Clone(told) }
+			replaced := make(chan struct{})
 			listen := func(name string, then func()) {
 				config.AddConnectionEventListener(func(models.ConnectionEvent) {
+					mu.Lock()
 					told = append(told, name)
+					mu.Unlock()
 					then()
 				})
 			}
@@ -157,15 +163,19 @@ func TestAListenerIsNotToldOfAReplacedConnectionsEnd(t *testing.T) {
 				if len(sources) == 1 {
 					config.ActiveRest(2 * time.Hour)
 					assert.NoError(t, config.Init(openfeature.EvaluationContext{}))
+					close(replaced)
 				}
 			})
 			listen("second", func() {})
 			config.ReportStoppedFrom(sources[0].repository, errors.NewStopReason(reason, "status"), "the old one", nil)
+			<-replaced
 			require.Len(t, sources, 2)
-			assert.Equal(t, []string{"first"}, told)
+			time.Sleep(20 * time.Millisecond)
+			assert.Equal(t, []string{"first"}, names())
 
 			config.ReportStoppedFrom(sources[1].repository, errors.NewStopReason(reason, "status"), "its own", nil)
-			assert.Equal(t, []string{"first", "first", "second"}, told, "the new one's own end is told to both")
+			require.Eventually(t, func() bool { return len(names()) == 3 }, time.Second, time.Millisecond)
+			assert.Equal(t, []string{"first", "first", "second"}, names(), "the new one's own end is told to both")
 		})
 	}
 }
@@ -318,21 +328,23 @@ func TestListenersAreToldWhatIsStillTrue(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var sources []*planSource
 			config := newReplaceableProvider(t, &sources)
-			second, once := 0, false
+			var second atomic.Int64
+			var once atomic.Bool
 			config.AddConnectionEventListener(func(models.ConnectionEvent) {
-				if once {
+				if !once.CompareAndSwap(false, true) {
 					return
 				}
-				once = true
 				config.ActiveRest(2 * time.Hour)
 				if replace {
 					assert.NoError(t, config.Init(openfeature.EvaluationContext{}))
 					config.ReportStoppedFrom(sources[1].repository, errors.NewStopReason(errors.ErrKeyRejected, "status 403"), "its own", nil)
 				}
 			})
-			config.AddConnectionEventListener(func(models.ConnectionEvent) { second++ })
+			config.AddConnectionEventListener(func(models.ConnectionEvent) { second.Add(1) })
 			config.ReportStoppedFrom(sources[0].repository, errors.NewStopReason(errors.ErrKeyRejected, "status 403"), "the old one", nil)
-			assert.Equal(t, 1, second)
+			require.Eventually(t, func() bool { return second.Load() > 0 }, time.Second, time.Millisecond)
+			time.Sleep(20 * time.Millisecond)
+			assert.EqualValues(t, 1, second.Load())
 		})
 	}
 }
@@ -419,10 +431,11 @@ func TestAProviderStillStaleIsNotReportedStaleAgain(t *testing.T) {
 			var sources []*planSource
 			config := newReplaceableProvider(t, &sources)
 			time.Sleep(2 * afterInitDelay)
-			told := 0
-			config.AddConnectionEventListener(func(models.ConnectionEvent) { told++ })
+			var told atomic.Int64
+			config.AddConnectionEventListener(func(models.ConnectionEvent) { told.Add(1) })
 			refused := errors.NewStopReason(errors.ErrKeyRejected, "status 403")
 			config.ReportStoppedFrom(sources[0].repository, refused, "refused", nil)
+			require.Eventually(t, func() bool { return told.Load() == 1 }, time.Second, time.Millisecond)
 			config.EdgeProvider = func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
 				sources = append(sources, &planSource{repository: repository})
 				return sources[1], nil
@@ -446,7 +459,7 @@ func TestAProviderStillStaleIsNotReportedStaleAgain(t *testing.T) {
 			config.ReportStoppedFrom(sources[1].repository, refused, "refused again", nil)
 			read()
 			assert.Equal(t, want, reported)
-			assert.Equal(t, 2, told)
+			assert.Eventually(t, func() bool { return told.Load() == 2 }, time.Second, time.Millisecond)
 			assert.True(t, config.ConnectionFailed())
 		})
 	}

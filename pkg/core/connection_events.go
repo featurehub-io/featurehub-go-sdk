@@ -17,6 +17,7 @@ type connectionEvents struct {
 	resets    int                      // counts the connections, to tell an event of one that has been replaced
 	listeners map[int]*connectionListener
 	next      int
+	last      chan struct{} // closed when the listeners have been told of the connection's last event (nil: none yet)
 }
 
 // connectionListener is a listener, and the events of the current connection it has been told of (or is being told of):
@@ -46,6 +47,7 @@ func (r *ClientFeatureHubRepository) resetConnectionEvents() (restore func() (te
 		told[id], listener.told = listener.told, nil
 	}
 	e.happened = nil
+	e.last = nil // the new connection's events don't wait for a listener that is still being told of the old one's
 	e.resets++
 
 	return func() (func(), bool) {
@@ -91,8 +93,8 @@ func (r *ClientFeatureHubRepository) tell(id int, event models.ConnectionEvent, 
 	r.tellConnectionEvent(listener.listen, event)
 }
 
-// markConnectionEvent records event, and returns the function that tells the listeners, which does nothing if it had
-// already happened.
+// markConnectionEvent records event, and returns the function that tells the listeners, on a goroutine of their own (after they
+// have been told of an earlier event of the same connection). It does nothing if the event had already happened.
 func (r *ClientFeatureHubRepository) markConnectionEvent(event models.ConnectionEvent) func() {
 	e := &r.connection
 	e.mu.Lock()
@@ -102,7 +104,17 @@ func (r *ClientFeatureHubRepository) markConnectionEvent(event models.Connection
 	}
 	e.happened = append(e.happened, event)
 	resets, next := e.resets, e.next
-	return func() { r.tellAll(event, resets, next) }
+	earlier, told := e.last, make(chan struct{})
+	e.last = told
+	return func() {
+		go func() {
+			defer close(told)
+			if earlier != nil {
+				<-earlier
+			}
+			r.tellAll(event, resets, next)
+		}()
+	}
 }
 
 // tellConnectionEvent calls a listener, logging rather than passing on a panic:
@@ -177,7 +189,8 @@ func (c *Config) EnvironmentStale() bool {
 
 // AddConnectionEventListener adds a listener told when the provider's source stops for good: ConnectionFailed or
 // EnvironmentStale, each once, and at once if it has already happened (see the repository's). It is called after
-// the provider's OpenFeature event (PROVIDER_ERROR or PROVIDER_STALE) is emitted. It returns a function that removes
+// the provider's OpenFeature event (PROVIDER_ERROR or PROVIDER_STALE) is emitted, on a goroutine of its own: nothing in the
+// SDK waits for it, so it may use the provider, or wait for another goroutine that does. It returns a function that removes
 // the listener; on a shut-down provider the listener is never called.
 func (c *Config) AddConnectionEventListener(listener models.ConnectionEventListener) func() {
 	repository := c.repo()

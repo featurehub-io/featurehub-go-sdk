@@ -99,6 +99,9 @@ log line, error or event has an SDK key in it, nor the query, user or password o
 went wrong, but not where. The one exception is a mistyped URL with no host name, `http://user:12345/path`: a password that
 is only digits can't be told from a port there, and ports are logged.
 
+The SDK can log while it holds a lock, so a `logrus` hook or writer of your own must not use the SDK, nor wait for another
+goroutine that does: it could wait for ever.
+
 This doesn't cover what your own code, or Go's, writes. An `http.Client` you give the SDK (for snapshots or updates), and
 whatever you replace `http.DefaultTransport` with, see each request's whole URL, with the SDK key in it, and its headers,
 with the evaluation context. What they log, and what a stack trace or an error reporter can reach through them, is your

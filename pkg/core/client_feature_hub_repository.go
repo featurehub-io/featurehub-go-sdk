@@ -110,6 +110,15 @@ func (r *ClientFeatureHubRepository) setFor(header string) *featureSet {
 	return nil
 }
 
+// readyFor is setFor once the repository is ready, and nil before then. (Readiness is checked first, as the set could otherwise
+// be the empty one from just before the first features arrived.)
+func (r *ClientFeatureHubRepository) readyFor(header string) *featureSet {
+	if !r.IsReady() {
+		return nil
+	}
+	return r.setFor(header)
+}
+
 // sha is the SHA of the current features:
 func (r *ClientFeatureHubRepository) sha() string {
 	return r.features.Load().sha

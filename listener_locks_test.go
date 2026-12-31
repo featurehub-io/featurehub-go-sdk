@@ -203,3 +203,34 @@ func (c *endingClient) StopReason() error {
 	}
 	return nil
 }
+
+// Nothing waits for a listener to finish: neither the Init that made the connection, nor closing it, nor a read (the
+// protocol's connection_events.no_locks). The listener here waits for each.
+func TestNothingWaitsForAListener(t *testing.T) {
+	forContextModes(t, func(t *testing.T, newConfig func(url string) *core.Config) {
+		server := newPlanServer(t, func(string) int { return http.StatusForbidden })
+		config := newConfig(server.URL)
+		config.WithWaitForData(5 * time.Second)
+		initialised := make(chan struct{})
+		result := make(chan string, 1)
+		config.AddConnectionEventListener(func(models.ConnectionEvent) {
+			_ = dessert(config, t, "free") // with passive polling, this asks for a request
+			waitedFor := "Init"
+			select {
+			case <-initialised:
+				closed := make(chan struct{})
+				go func() { config.Shutdown(); close(closed) }()
+				select {
+				case <-closed:
+					waitedFor = "nothing"
+				case <-time.After(time.Second):
+					waitedFor = "Shutdown"
+				}
+			case <-time.After(time.Second):
+			}
+			result <- waitedFor
+		})
+		go func() { _ = config.Init(onPlan("free")); close(initialised) }()
+		assertListenerFinished(t, result, "nothing")
+	})
+}

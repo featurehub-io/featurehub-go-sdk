@@ -150,7 +150,7 @@ func (c *Config) contextWait() time.Duration {
 // say this of (ProcessFeatures) are taken to be the active context's.
 func (c *Config) awaitContext(ctx context.Context, repository *ClientFeatureHubRepository, sent *sentContext) (*featureSet, *resolution) {
 	header := sent.header
-	if set := repository.setFor(header); set != nil && repository.IsReady() && c.context.activeHeader() == header {
+	if set := repository.readyFor(header); set != nil && c.context.activeHeader() == header {
 		return set, nil
 	}
 
@@ -166,6 +166,13 @@ func (c *Config) awaitContext(ctx context.Context, repository *ClientFeatureHubR
 	}
 	defer func() { <-turn }()
 
+	// (a connection may be being made, by an application's edge provider that is slow)
+	if !c.lockEdge(ctx.Done(), timer.C) {
+		if ctx.Err() != nil {
+			return nil, notReadyForContext(ctx.Err().Error())
+		}
+		return nil, notReadyForContext("")
+	}
 	client, stopped := c.changeContext(sent)
 	ticker := time.NewTicker(stopCheckInterval)
 	defer ticker.Stop()
@@ -174,7 +181,7 @@ func (c *Config) awaitContext(ctx context.Context, repository *ClientFeatureHubR
 		if c.closed.Load() {
 			return nil, notReadyForContext(shutDownMessage)
 		}
-		if set := repository.setFor(header); set != nil && repository.IsReady() {
+		if set := repository.readyFor(header); set != nil {
 			return set, nil
 		}
 		if c.context.activeHeader() != header {
@@ -196,8 +203,10 @@ func (c *Config) awaitContext(ctx context.Context, repository *ClientFeatureHubR
 		select {
 		case <-signal:
 		case <-ticker.C:
-			client = c.currentEdgeClient() // it may have been replaced, and the new one asked for the same context
-			stopped = client == nil || client.Stopped()
+			// it may have been replaced, and the new one asked for the same context
+			if current, known := c.tryEdgeClient(); known {
+				client, stopped = current, current == nil || current.Stopped()
+			}
 		case <-timer.C:
 			return nil, notReadyForContext("")
 		case <-ctx.Done():
@@ -207,9 +216,9 @@ func (c *Config) awaitContext(ctx context.Context, repository *ClientFeatureHubR
 }
 
 // changeContext makes a resolution's context the active one, if it isn't already, and asks the edge client for its
-// features unless it has stopped. It returns the client (nil if there is none), and whether it has stopped.
+// features unless it has stopped. It returns the client (nil if there is none), and whether it has stopped. edgeMu must be
+// held, and is released.
 func (c *Config) changeContext(sent *sentContext) (interfaces.EdgeClient, bool) {
-	c.edgeMu.Lock()
 	defer c.edgeMu.Unlock()
 	stopped := c.client == nil || c.client.Stopped()
 	if c.context.activeHeader() == sent.header {
@@ -233,9 +242,33 @@ func notReadyForContext(why string) *resolution {
 	return &r
 }
 
-// currentEdgeClient is the edge client, or nil if there is none:
-func (c *Config) currentEdgeClient() interfaces.EdgeClient {
-	c.edgeMu.Lock()
+// tryEdgeClient is the edge client (nil if there is none), or false if a connection is being made or closed just now: whoever is
+// waiting for features then looks again later, so that it never waits longer than it may.
+func (c *Config) tryEdgeClient() (interfaces.EdgeClient, bool) {
+	if !c.edgeMu.TryLock() {
+		return nil, false
+	}
 	defer c.edgeMu.Unlock()
-	return c.client
+	return c.client, true
+}
+
+// lockEdge locks edgeMu, or returns false if done or deadline comes first (either may be nil):
+func (c *Config) lockEdge(done <-chan struct{}, deadline <-chan time.Time) bool {
+	if c.edgeMu.TryLock() {
+		return true
+	}
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if c.edgeMu.TryLock() {
+				return true
+			}
+		case <-done:
+			return false
+		case <-deadline:
+			return false
+		}
+	}
 }

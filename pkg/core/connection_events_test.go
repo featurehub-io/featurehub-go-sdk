@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // The protocol's repository.connection_events: public flags and a subscription, each event once, late listeners
@@ -34,6 +36,7 @@ func TestConnectionEvents(t *testing.T) {
 
 	assert.True(t, config.EnvironmentStale())
 	assert.True(t, config.ConnectionFailed())
+	require.Eventually(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(early) == 2 }, time.Second, time.Millisecond)
 	mu.Lock()
 	assert.Equal(t, []models.ConnectionEvent{models.EnvironmentStale, models.ConnectionFailed}, early, "each once, despite the panicking listener")
 	mu.Unlock()
@@ -50,15 +53,16 @@ func TestTheConnectionEventFollowsTheProviderEvent(t *testing.T) {
 	config.Logger.SetOutput(new(bytes.Buffer))
 	config.repo().ProcessFeatures(readyFeatures)
 
-	sawProviderEvent := false
+	sawProviderEvent := make(chan bool, 1)
 	config.AddConnectionEventListener(func(models.ConnectionEvent) {
 		select {
 		case <-config.EventChannel():
-			sawProviderEvent = true
+			sawProviderEvent <- true
 		default:
+			sawProviderEvent <- false
 		}
 	})
 	config.ReportStopped(errors.NewStopReason(errors.ErrServerRequestedStop, "edge.stale"), "stale", nil)
 
-	assert.True(t, sawProviderEvent, "PROVIDER_STALE was already emitted")
+	assert.True(t, <-sawProviderEvent, "PROVIDER_STALE was already emitted")
 }
