@@ -54,8 +54,9 @@ type featureSet struct {
 type repositoryListener struct {
 	ready   func()
 	changed func(keys []string)
-	// contextFeatures (if set) is told when a full set of features has been published
-	contextFeatures func()
+	// contextFeatures (if set) is told when a full set of features has been published, and by which edge client's connection
+	// (see newConnection; 0 if it isn't known)
+	contextFeatures func(connection int)
 }
 
 func NewClientFeatureHubRepository(logger *logrus.Logger) *ClientFeatureHubRepository {
@@ -493,7 +494,11 @@ func (r *ClientFeatureHubRepository) processFeatures(context string, forContext 
 	r.logger.Debugf("Received %d features from server", len(features))
 	r.updated(changed, true)
 	if listener := r.listener.Load(); listener != nil && listener.contextFeatures != nil {
-		listener.contextFeatures()
+		connection := 0
+		if from != nil {
+			connection = from.connection
+		}
+		listener.contextFeatures(connection)
 	}
 	return true
 }

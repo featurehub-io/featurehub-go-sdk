@@ -318,7 +318,7 @@ The provider emits OpenFeature events, which you can handle with `openfeature.Ad
 
 | Event | When |
 |---|---|
-| `PROVIDER_READY` | the first features have arrived (emitted by OpenFeature when `Init` succeeds, or by the provider if they arrive after `Init` gave up waiting) |
+| `PROVIDER_READY` | the first features have arrived (emitted by OpenFeature when `Init` succeeds, or by the provider if they arrive after `Init` gave up waiting), or those of a new connection made in place of one that had stopped for good |
 | `PROVIDER_CONFIGURATION_CHANGED` | features have changed; `FlagChanges` has their keys (new, deleted, renamed - both keys - or with another version, value, lock, strategy or type). The values another evaluation context gets from the server are not a change |
 | `PROVIDER_STALE` | the server asked the provider to stop (an `edge.stale` config event when streaming, a `236` status when polling), or the connection stopped for good after the first features arrived (see below): the features already received are still served, but will not be updated |
 | `PROVIDER_ERROR` (code `PROVIDER_FATAL`) | FeatureHub rejected the provider before it got any features (see below); the provider is in OpenFeature's `FATAL` state |
@@ -329,6 +329,9 @@ The provider emits OpenFeature events, which you can handle with `openfeature.Ad
 	}
 	openfeature.AddHandler(openfeature.ProviderConfigChange, &onChange)
 ```
+
+A stale provider has features to use. So code that waits for the first features should go on when the provider is stale
+(`PROVIDER_STALE`, or `client.State()` is `openfeature.StaleState`) as well as when it is ready.
 
 ### Stopping for good
 

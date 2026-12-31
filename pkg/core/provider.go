@@ -377,9 +377,18 @@ func (c *Config) featuresReady() {
 // emitReady emits PROVIDER_READY, which is also the news that a connection replacing a stopped one has its features:
 func (c *Config) emitReady() {
 	c.eventsMu.Lock()
+	defer c.eventsMu.Unlock()
+	c.sendReady()
+}
+
+// sendReady is emitReady. eventsMu must be held, so that a connection that stops meanwhile is reported after it, or, if it was
+// before it, isn't followed by READY:
+func (c *Config) sendReady() {
 	c.replacedEnd = nil
-	c.eventsMu.Unlock()
-	c.emitAfterInit(openfeature.Event{
+	if c.stale != nil {
+		return
+	}
+	c.sendAfterInit(openfeature.Event{
 		EventType:            openfeature.ProviderReady,
 		ProviderEventDetails: openfeature.ProviderEventDetails{Message: "FeatureHub features have arrived"},
 	})
@@ -387,8 +396,9 @@ func (c *Config) emitReady() {
 
 // contextFeatures is called (by the repository) when a full set of features has arrived. It wakes whatever waits for a
 // context's features, and emits PROVIDER_READY if an Init has given up waiting for them, or if they are the first of a
-// connection that replaced one that had stopped for good (the protocol's transport.replaced_connection.starts_afresh):
-func (c *Config) contextFeatures() {
+// connection that replaced one that had stopped for good (the protocol's transport.replaced_connection.starts_afresh).
+// connection is the one they came from (0 if it isn't known), as news of an earlier one's can be late:
+func (c *Config) contextFeatures(connection int) {
 	c.readyMu.Lock()
 	announce := false
 	if repository := c.repo(); c.announceContext && repository != nil && repository.featuresFor(c.context.activeHeader()) {
@@ -397,11 +407,10 @@ func (c *Config) contextFeatures() {
 	}
 	c.readyMu.Unlock()
 	c.eventsMu.Lock()
-	announce = announce || c.replacedEnd != nil
-	c.eventsMu.Unlock()
-	if announce {
-		c.emitReady()
+	if announce || c.replacedEnd != nil && (connection == 0 || connection == c.replacedBy) {
+		c.sendReady()
 	}
+	c.eventsMu.Unlock()
 	c.context.arrived()
 }
 
@@ -474,6 +483,11 @@ const afterInitDelay = 100 * time.Millisecond
 func (c *Config) emitAfterInit(event openfeature.Event) {
 	c.eventsMu.Lock()
 	defer c.eventsMu.Unlock()
+	c.sendAfterInit(event)
+}
+
+// sendAfterInit is emitAfterInit. eventsMu must be held:
+func (c *Config) sendAfterInit(event openfeature.Event) {
 	if c.initsRunning > 0 || c.settling > 0 || len(c.heldEvents) > 0 {
 		c.hold(event)
 		return

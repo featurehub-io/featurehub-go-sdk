@@ -84,6 +84,7 @@ type Config struct {
 	heldEvents        []openfeature.Event                 // events waiting for Init's result to be recorded (see emitAfterInit)
 	stale             *openfeature.Event                  // the PROVIDER_STALE, once the source has stopped for good
 	replacedEnd       *openfeature.Event                  // how the connection a new one replaced had ended, until the new one's features arrive
+	replacedBy        int                                 // the connection of that new one
 	// Snapshot, if set, makes the provider get its features from a snapshot server (your own server re-serving
 	// FeatureHub's features, see the snapshot package) instead of from FeatureHub: ServerAddress and SDKKey must
 	// then be empty. Set it before the provider is registered.
@@ -528,9 +529,12 @@ func (c *Config) newConnection(repository *ClientFeatureHubRepository) (connecti
 		c.replacedEnd = &openfeature.Event{EventType: openfeature.ProviderError}
 	}
 	c.stale = nil
+	// If Init has given up waiting for this connection to be made, nothing would say again that the provider is STALE, so what
+	// says so is kept.
+	initialising := c.initsRunning > 0
 	var dropped []openfeature.Event
 	drop := func(event openfeature.Event) bool {
-		ofItsEnd := event.EventType == openfeature.ProviderStale || event.EventType == openfeature.ProviderError
+		ofItsEnd := event.EventType == openfeature.ProviderStale && initialising || event.EventType == openfeature.ProviderError
 		if ofItsEnd {
 			dropped = append(dropped, event)
 		}
@@ -547,20 +551,23 @@ func (c *Config) newConnection(repository *ClientFeatureHubRepository) (connecti
 		}
 	}
 	c.heldEvents = slices.DeleteFunc(c.heldEvents, drop)
-	happened := repository.connection.reset()
+	restore := repository.resetConnectionEvents()
+	c.replacedBy = repository.newConnection()
 
-	return repository.newConnection(), func() {
+	return c.replacedBy, func() {
 		c.stopMu.Lock()
 		defer c.stopMu.Unlock()
-		if !repository.connection.restore(happened) {
+		tell, restored := restore()
+		if !restored {
 			return // it reported an end of its own before it failed
 		}
+		go tell() // edgeMu is held, and a listener may call the config
 		c.failed.Store(failed)
 		c.eventsMu.Lock()
 		defer c.eventsMu.Unlock()
 		c.stale, c.replacedEnd = stale, replacedEnd
 		for _, event := range dropped {
-			c.hold(event)
+			c.sendAfterInit(event) // (Init may have given up waiting, long ago)
 		}
 	}
 }
@@ -723,9 +730,14 @@ func (c *Config) reportStopped(from *contextReceiver, reason error, message stri
 			ProviderEventDetails: openfeature.ProviderEventDetails{Message: message, EventMetadata: metadata},
 		}
 		c.eventsMu.Lock()
+		defer c.eventsMu.Unlock()
+		// a connection that replaced a stopped one, and has stopped too before it had features: the provider is STALE still, and
+		// has said so since the last Init (see initStarted), so it doesn't again
+		stillStale := c.replacedEnd != nil && c.replacedEnd.EventType == openfeature.ProviderStale && c.initsRunning == 0
 		c.stale, c.replacedEnd = &event, nil
-		c.eventsMu.Unlock()
-		c.emitAfterInit(event)
+		if !stillStale {
+			c.sendAfterInit(event)
+		}
 		return
 	}
 

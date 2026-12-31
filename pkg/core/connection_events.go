@@ -30,28 +30,40 @@ func (e *connectionEvents) has(event models.ConnectionEvent) bool {
 	return false
 }
 
-// reset forgets what has happened, which it returns, when a new connection starts. The listeners stay, and are told of its
-// own end:
-func (e *connectionEvents) reset() []models.ConnectionEvent {
+// resetConnectionEvents forgets what has happened, when a new connection starts. The listeners stay, and are told of its own
+// end. restore undoes it, when the new connection could not be made, unless something has happened since (it then returns
+// false). It returns the function that tells the listeners added in between, which were told nothing.
+func (r *ClientFeatureHubRepository) resetConnectionEvents() (restore func() (tell func(), restored bool)) {
+	e := &r.connection
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	happened := e.happened
+	happened, firstNew := e.happened, e.next
 	e.happened = nil
 	e.resets++
-	return happened
-}
 
-// restore undoes reset, when the new connection could not be made. It does nothing, and returns false, if something has
-// happened since:
-func (e *connectionEvents) restore(happened []models.ConnectionEvent) bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if len(e.happened) > 0 {
-		return false
+	return func() (func(), bool) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if len(e.happened) > 0 {
+			return nil, false
+		}
+		e.happened = happened
+		e.resets--
+		resets := e.resets
+		var added []models.ConnectionEventListener
+		for i := firstNew; i < e.next; i++ {
+			if listener, ok := e.listeners[i]; ok {
+				added = append(added, listener)
+			}
+		}
+		return func() {
+			for _, listener := range added {
+				for _, event := range happened {
+					r.tell(listener, event, resets)
+				}
+			}
+		}, true
 	}
-	e.happened = happened
-	e.resets--
-	return true
 }
 
 // tell tells listener of an event of the connection that resets counted, unless that has been replaced since: a listener

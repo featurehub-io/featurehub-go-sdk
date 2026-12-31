@@ -2,6 +2,7 @@ package core
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -332,6 +333,121 @@ func TestListenersAreToldWhatIsStillTrue(t *testing.T) {
 			config.AddConnectionEventListener(func(models.ConnectionEvent) { second++ })
 			config.ReportStoppedFrom(sources[0].repository, errors.NewStopReason(errors.ErrKeyRejected, "status 403"), "the old one", nil)
 			assert.Equal(t, 1, second)
+		})
+	}
+}
+
+// refusedAndUnreplaceable is a provider that was refused, and whose next connection can't be made: whileMaking runs, and fails.
+func refusedAndUnreplaceable(t *testing.T, whileMaking func(config *Config)) *Config {
+	var sources []*planSource
+	config := newReplaceableProvider(t, &sources)
+	time.Sleep(2 * afterInitDelay)
+	config.ReportStoppedFrom(sources[0].repository, errors.NewStopReason(errors.ErrKeyRejected, "status 403"), "refused", nil)
+	config.EdgeProvider = func(config *Config, _ interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+		whileMaking(config)
+		return nil, errors.NewErrBadConfig("it can't be made")
+	}
+	config.ActiveRest(2 * time.Hour)
+	return config
+}
+
+// If making the new connection fails after Init has given up waiting, and its result has been recorded, nothing is left held:
+func TestEventsPutBackAfterInitAreEmitted(t *testing.T) {
+	config := refusedAndUnreplaceable(t, func(*Config) { time.Sleep(4 * afterInitDelay) })
+	config.WithWaitForData(10 * time.Millisecond)
+	require.NoError(t, config.Init(openfeature.EvaluationContext{}), "it has features")
+	require.Eventually(t, config.ConnectionFailed, 2*time.Second, 5*time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	config.eventsMu.Lock()
+	assert.Empty(t, config.heldEvents)
+	config.eventsMu.Unlock()
+	events := drainEvents(config)
+	require.NotEmpty(t, events)
+	assert.Equal(t, openfeature.ProviderStale, events[len(events)-1].EventType)
+}
+
+// A listener added while the new connection was being made is told, once it can't be, that the old one had failed. The others know:
+func TestAListenerAddedWhileAConnectionCannotBeMadeIsTold(t *testing.T) {
+	var before, during atomic.Int64
+	config := refusedAndUnreplaceable(t, func(config *Config) {
+		config.AddConnectionEventListener(func(models.ConnectionEvent) { during.Add(1) })
+	})
+	config.AddConnectionEventListener(func(models.ConnectionEvent) { before.Add(1) })
+	require.Error(t, config.Init(openfeature.EvaluationContext{}))
+	assert.Eventually(t, func() bool { return during.Load() == 1 }, time.Second, time.Millisecond)
+	assert.EqualValues(t, 1, before.Load())
+}
+
+// The old connection's features arrive, but the provider hears of them only once that connection has been refused and replaced: they
+// are not the new one's, so the provider isn't READY.
+func TestLateNewsOfTheOldConnectionsFeaturesIsNotReady(t *testing.T) {
+	var sources []*planSource
+	config := newReplaceableProvider(t, &sources)
+	time.Sleep(2 * afterInitDelay)
+	repository := config.repo()
+	original := *repository.listener.Load()
+	late := original
+	late.contextFeatures = func(connection int) {
+		repository.setListener(&original)
+		config.ReportStoppedFrom(sources[0].repository, errors.NewStopReason(errors.ErrKeyRejected, "status 403"), "refused", nil)
+		config.EdgeProvider = func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+			sources = append(sources, &planSource{repository: repository})
+			return sources[1], nil
+		}
+		config.ActiveRest(2 * time.Hour)
+		assert.NoError(t, config.Init(openfeature.EvaluationContext{}))
+		original.contextFeatures(connection)
+	}
+	repository.setListener(&late)
+	sources[0].repository.ProcessFeatures([]*models.FeatureState{pastry(1, "value")})
+	time.Sleep(2 * afterInitDelay)
+	last := func() openfeature.EventType {
+		events := drainEvents(config)
+		require.NotEmpty(t, events)
+		return events[len(events)-1].EventType
+	}
+	assert.Equal(t, openfeature.ProviderStale, last())
+	sources[1].repository.ProcessFeatures([]*models.FeatureState{pastry(1, "value")})
+	assert.Equal(t, openfeature.ProviderReady, last())
+}
+
+// A provider that is still STALE when the new connection stops too, long after Init, doesn't say so again. (Its connection's
+// listeners are told.) Once READY has been reported in between, it does:
+func TestAProviderStillStaleIsNotReportedStaleAgain(t *testing.T) {
+	for name, arrive := range map[string]bool{"no features in between": false, "features in between": true} {
+		t.Run(name, func(t *testing.T) {
+			var sources []*planSource
+			config := newReplaceableProvider(t, &sources)
+			time.Sleep(2 * afterInitDelay)
+			told := 0
+			config.AddConnectionEventListener(func(models.ConnectionEvent) { told++ })
+			refused := errors.NewStopReason(errors.ErrKeyRejected, "status 403")
+			config.ReportStoppedFrom(sources[0].repository, refused, "refused", nil)
+			config.EdgeProvider = func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+				sources = append(sources, &planSource{repository: repository})
+				return sources[1], nil
+			}
+			config.ActiveRest(2 * time.Hour)
+			require.NoError(t, config.Init(openfeature.EvaluationContext{}))
+			time.Sleep(2 * afterInitDelay)
+			var reported []openfeature.EventType
+			read := func() {
+				for _, event := range drainEvents(config) {
+					reported = append(reported, event.EventType)
+				}
+			}
+			read()
+			require.Equal(t, []openfeature.EventType{openfeature.ProviderStale}, reported)
+			want := reported
+			if arrive {
+				sources[1].repository.ProcessFeatures([]*models.FeatureState{pastry(1, "value")})
+				want = []openfeature.EventType{openfeature.ProviderStale, openfeature.ProviderReady, openfeature.ProviderStale}
+			}
+			config.ReportStoppedFrom(sources[1].repository, refused, "refused again", nil)
+			read()
+			assert.Equal(t, want, reported)
+			assert.Equal(t, 2, told)
+			assert.True(t, config.ConnectionFailed())
 		})
 	}
 }

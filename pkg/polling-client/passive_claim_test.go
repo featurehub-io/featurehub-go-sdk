@@ -62,14 +62,18 @@ func TestAReadAsAPassiveRequestFinishesMakesNoOther(t *testing.T) {
 // the interval has passed since that request still makes one.
 func TestConnectingAfterAPassiveRequestDoesNotPutOffTheNext(t *testing.T) {
 	server := &contextServer{}
-	provider := providerFor(t, server.start(t).URL).PassiveRest(200 * time.Millisecond)
+	provider := providerFor(t, server.start(t).URL).PassiveRest(time.Hour)
 	client, err := NewPollingClient(provider, core.NewClientFeatureHubRepository(provider.Logger))
 	require.NoError(t, err)
 	t.Cleanup(client.Close)
 	require.NoError(t, client.Poll())
-	time.Sleep(250 * time.Millisecond)
+	require.Eventually(t, func() bool { return client.finishedPolls() == 1 && !client.polling.Busy() }, 2*time.Second, time.Millisecond)
+	time.Sleep(50 * time.Millisecond) // for the client to have set the expiry
+	client.mu.Lock()
+	client.whenPollingCacheExpires = time.Now().Add(-time.Millisecond) // the interval has passed
+	client.mu.Unlock()
 	client.Connect()
 	require.Len(t, server.seen(), 1)
 	require.NoError(t, client.Poll())
-	assert.Eventually(t, func() bool { return len(server.seen()) == 2 }, 150*time.Millisecond, 5*time.Millisecond)
+	assert.Eventually(t, func() bool { return len(server.seen()) == 2 }, 2*time.Second, 5*time.Millisecond)
 }
