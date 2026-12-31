@@ -110,7 +110,33 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 		}
 	}
 	c.running.Store(true)
-	return nil
+	return c.leftWithNoConnection(ctx, start)
+}
+
+// leftWithNoConnection is the error of an Init whose connection was closed as it was made, with none made since: the provider has
+// features, but nothing will update them until another Init makes a connection. That one's features make it READY. (If another
+// Init is making it, this one waits no longer than it may, and leaves the result to that.)
+func (c *Config) leftWithNoConnection(ctx context.Context, start time.Time) error {
+	var deadline <-chan time.Time
+	if c.WaitForData != nil {
+		timer := time.NewTimer(*c.WaitForData - time.Since(start))
+		defer timer.Stop()
+		deadline = timer.C
+	}
+	if !c.lockEdge(ctx.Done(), deadline) {
+		return nil
+	}
+	defer c.edgeMu.Unlock()
+	switch {
+	case c.closed.Load():
+		return c.initError(errors.NewErrConfigClosed())
+	case c.client != nil:
+		return nil
+	}
+	c.readyMu.Lock()
+	c.announceContext = true
+	c.readyMu.Unlock()
+	return generalError(errors.NewErrEdgeStopped(errors.ErrClientClosed))
 }
 
 // connectWithin is connect, waiting no longer than Init may (until ctx is done, or WaitForData from start runs out):
@@ -412,7 +438,6 @@ func (c *Config) dropHeldReady() {
 // connection that replaced one that had stopped for good (the protocol's transport.replaced_connection.starts_afresh).
 // connection is the one they came from (0 if it isn't known), as news of an earlier one's can be late:
 func (c *Config) contextFeatures(connection int) {
-	c.answeredBy.Store(int64(connection))
 	c.readyMu.Lock()
 	announce := false
 	if repository := c.repo(); c.announceContext && repository != nil && repository.featuresFor(c.context.activeHeader()) {

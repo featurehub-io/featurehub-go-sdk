@@ -1,0 +1,83 @@
+package client
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
+	"github.com/open-feature/go-sdk/openfeature"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// With an interval of 0 nothing asks again by itself, so an Init after one that failed does, with a client-evaluated key too. Once
+// it has its features the provider is running, and an Init makes no request.
+func TestInitAsksAgainAfterAFailureWithAnIntervalOfZero(t *testing.T) {
+	var requests, status atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if code := int(status.Load()); code != http.StatusOK {
+			w.WriteHeader(code)
+			return
+		}
+		features := `[{"id":"1","key":"dessert","version":1,"type":"STRING","value":"sticky rice"}]`
+		if strings.HasPrefix(r.URL.Path, "/features") {
+			features = `[{"id":"isaan","features":` + features + `}]`
+		}
+		_, _ = w.Write([]byte(features))
+	}))
+	t.Cleanup(server.Close)
+	for name, config := range map[string]*core.Config{
+		"active":           New(server.URL, "default/isaan/key*client").ActiveRest(0),
+		"passive":          New(server.URL, "default/isaan/key*client").PassiveRest(0),
+		"active snapshot":  NewSnapshot(core.SnapshotOptions{URL: server.URL + "/snapshot"}).ActiveRest(0),
+		"passive snapshot": NewSnapshot(core.SnapshotOptions{URL: server.URL + "/snapshot"}).PassiveRest(0),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(config.Shutdown)
+			config.WithWaitForData(3 * time.Second)
+			requests.Store(0)
+			status.Store(http.StatusServiceUnavailable)
+			require.Error(t, config.Init(openfeature.EvaluationContext{}))
+			require.EqualValues(t, 1, requests.Load())
+			require.Error(t, config.Init(openfeature.EvaluationContext{}))
+			assert.EqualValues(t, 2, requests.Load())
+			status.Store(http.StatusOK)
+			require.NoError(t, config.Init(openfeature.EvaluationContext{}))
+			assert.EqualValues(t, 3, requests.Load())
+			assert.Equal(t, "sticky rice", config.StringEvaluation(t.Context(), "dessert", "none", nil).Value)
+			require.NoError(t, config.Init(openfeature.EvaluationContext{}))
+			time.Sleep(50 * time.Millisecond)
+			assert.EqualValues(t, 3, requests.Load())
+		})
+	}
+}
+
+// With passive polling, a flag read for the user's changed plan once the interval has passed makes one request, for that plan. (The
+// changed plan's request is the refresh too.)
+func TestAPlanChangedOnceThePassiveIntervalHasPassed(t *testing.T) {
+	const interval = 100 * time.Millisecond
+	for name, newConfig := range map[string]func(url string) *core.Config{
+		"polling": func(url string) *core.Config { return New(url, "default/env/key").PassiveRest(interval) },
+		"snapshot": func(url string) *core.Config {
+			return NewSnapshot(core.SnapshotOptions{URL: url + "/snapshot", SendContext: true}).PassiveRest(interval)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for range 10 {
+				server := newPlanServer(t, nil)
+				config := newConfig(server.URL)
+				require.NoError(t, config.Init(onPlan("free")))
+				time.Sleep(interval + 20*time.Millisecond)
+				assert.Equal(t, dessertOf("paid"), dessert(config, t, "paid").Value)
+				time.Sleep(interval / 3)
+				assert.Equal(t, map[string]int{"free": 1, "paid": 1}, server.counts())
+				config.Shutdown()
+			}
+		})
+	}
+}

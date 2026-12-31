@@ -81,6 +81,13 @@ func (r *ClientFeatureHubRepository) isConnection(connection int) bool {
 	return r.connections == connection
 }
 
+// featuresBroughtBy is the connection the last full set of features came from, or 0 if it isn't known:
+func (r *ClientFeatureHubRepository) featuresBroughtBy() int {
+	r.featuresMutex.Lock()
+	defer r.featuresMutex.Unlock()
+	return r.broughtBy
+}
+
 // connectionRepository is the repository as one edge client is given it: once the edge client has been replaced, or
 // closed by the config, it ignores whatever comes. (An edge client can't check that it is closed and apply its features in
 // one step.)

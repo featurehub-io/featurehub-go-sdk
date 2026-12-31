@@ -149,6 +149,7 @@ arrived by then, it fails (the provider is in OpenFeature's `ERROR` state), but 
 `PROVIDER_READY` when they do: a server that is down when your application starts needs nothing from you. Without
 `WithWaitForData`, `SetProviderAndWait` waits for as long as the server is down. `SetProvider` (without waiting)
 initialises the provider in the background. A provider that has been shut down cannot be used again: create a new one.
+With a polling interval of 0 a failed first request is not retried: register the provider again (or call `Init`) to ask again.
 
 Calling `Streaming()`, `ActiveRest()` or `PassiveRest()` on a provider that is already connected closes its connection. Only
 `Init` makes the new one, so call it (or register the provider again); reading a flag doesn't. Until then reads are answered

@@ -34,6 +34,7 @@ type ClientFeatureHubRepository struct {
 
 	// guarded by featuresMutex:
 	connections int     // counts edge clients, so what a replaced one brings late is ignored (see connectionRepository)
+	broughtBy   int     // the connection the last full set of features came from (0 if it is not known)
 	received    bool    // a full set has been received, even an empty one
 	active      *string // the active context (its x-featurehub header), for a source that is sent it (nil if it isn't)
 	changes     int     // counts changes of the active context, so one back to an earlier context is seen as a change (see contextReceiver)
@@ -498,15 +499,16 @@ func (r *ClientFeatureHubRepository) processFeatures(context string, forContext 
 	}
 	r.publishFor(context, forContext, newFeatures)
 	r.received, r.awaiting = true, false
+	connection := 0
+	if from != nil {
+		connection = from.connection
+	}
+	r.broughtBy = connection
 	r.featuresMutex.Unlock()
 
 	r.logger.Debugf("Received %d features from server", len(features))
 	r.updated(changed, true)
 	if listener := r.listener.Load(); listener != nil && listener.contextFeatures != nil {
-		connection := 0
-		if from != nil {
-			connection = from.connection
-		}
 		listener.contextFeatures(connection)
 	}
 	return true

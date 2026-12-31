@@ -69,7 +69,6 @@ type Config struct {
 	edgeMu            sync.Mutex        // guards client, and makes Init, Shutdown and the edge type changes take turns
 	client            interfaces.EdgeClient
 	closed            atomic.Bool
-	answeredBy        atomic.Int64                        // the connection the last full set of features came from (0 if it isn't known)
 	events            chan openfeature.Event              // provider events, read by OpenFeature (EventChannel)
 	readyMu           sync.Mutex                          // guards announceReady, and closing ready
 	ready             chan struct{}                       // closed when the repository first has features
@@ -324,25 +323,38 @@ func (c *Config) closeEdge() {
 // Idempotent: a Shutdown while another is running waits for it to finish. Interceptors are closed without any lock held, so their Close may call back into the
 // config (which is then closed). Every wait is bounded by CloseTimeout (logged when it runs out), so
 // an interceptor whose Close hangs, or calls Shutdown itself, delays Shutdown by at most that long. An Init or an evaluation
-// that is waiting for features stops waiting.
+// that is waiting for features stops waiting. If an edge provider is still making a connection when the wait runs out, the rest
+// is done, and that connection closed, once it has been made.
 func (c *Config) Shutdown() {
 	timeout := c.CloseTimeout()
-	c.edgeMu.Lock()
-	if c.closed.Load() {
+	c.closed.Store(true)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	if !c.lockEdge(nil, timer.C) {
+		c.Logger.WithField("timeout", timeout).Warn("a connection was still being made when Shutdown's timeout ran out: it will be closed once it has been made")
+		go func() {
+			c.edgeMu.Lock()
+			c.shutdown(timeout)
+		}()
+		return
+	}
+	c.shutdown(timeout)
+}
+
+// shutdown closes the config, or waits for another Shutdown that is doing so. edgeMu must be held, and is released:
+func (c *Config) shutdown(timeout time.Duration) {
+	if c.closeDone != nil {
 		done := c.closeDone
 		c.edgeMu.Unlock()
-		if done != nil {
-			timer := time.NewTimer(timeout)
-			defer timer.Stop()
-			select {
-			case <-done:
-			case <-timer.C:
-				c.Logger.WithField("timeout", timeout).Warn("another Shutdown was still running when the timeout ran out")
-			}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			c.Logger.WithField("timeout", timeout).Warn("another Shutdown was still running when the timeout ran out")
 		}
 		return
 	}
-	c.closed.Store(true)
 	done := make(chan struct{})
 	c.closeDone = done
 	defer close(done)
@@ -494,6 +506,11 @@ func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, int, e
 		if sent != nil && !(sameContext && c.answered(sent.header)) {
 			c.client.ContextChange(sent.header)
 		}
+		// With an interval of 0 nothing else asks again after a failed request, whoever evaluates the features (the protocol's
+		// interval.zero_polls_once)
+		if sent == nil && c.onlyRequestFailed(c.client) != nil {
+			c.client.ContextChange("")
+		}
 		return nil, 0, nil
 	}
 
@@ -509,6 +526,9 @@ func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, int, e
 		return nil, 0, err
 	}
 	c.client = client
+	if c.closed.Load() { // a Shutdown that is waiting for edgeMu, or gave up waiting, closes it
+		return nil, 0, errors.NewErrConfigClosed()
+	}
 
 	// the client may be stopped before it connects (e.g. the server rejected the SDK key on the first request, or
 	// answered with a 236 and the features)
@@ -531,7 +551,7 @@ func (c *Config) answered(header string) bool {
 	if repository == nil || !repository.IsReady() || !repository.featuresFor(header) {
 		return false
 	}
-	connection := int(c.answeredBy.Load())
+	connection := repository.featuresBroughtBy()
 	return connection == 0 || repository.isConnection(connection)
 }
 
@@ -635,7 +655,7 @@ func (c *Config) newConnection(repository *ClientFeatureHubRepository) (connecti
 		c.failed.Store(failed)
 		c.eventsMu.Lock()
 		defer c.eventsMu.Unlock()
-		brought := repository.IsReady() && c.answeredBy.Load() == int64(c.replacedBy)
+		brought := repository.IsReady() && repository.featuresBroughtBy() == c.replacedBy
 		announced := replacing != nil && c.replacedEnd == nil
 		c.stale, c.replacedEnd = stale, replacedEnd
 		// it may have brought features before it failed, but nothing will bring those up to date

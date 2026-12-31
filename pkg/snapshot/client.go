@@ -148,13 +148,15 @@ func (c *Client) Poll() error {
 // is given) straight away, and forgets the ETag: only a full set answers a context change, not a 304. Asked for the
 // current context again, it does nothing if its features have been loaded, waits for its request if that is in
 // progress, and makes a new one if it failed. Before Connect it requests nothing, as Connect's first request uses the
-// context.
+// context. A client that sends no context (SendContext) only asks again, if its last request failed.
 func (c *Client) ContextChange(header string) {
-	if !c.options.SendContext {
+	c.mu.Lock()
+	// (one that sends no context is only asked again: with an interval of 0, after its request has failed)
+	if !c.options.SendContext && c.failure == nil {
+		c.mu.Unlock()
 		return
 	}
-	c.mu.Lock()
-	if c.context != header {
+	if c.options.SendContext && c.context != header {
 		c.context, c.loaded = header, false
 		c.before = c.finished
 		c.changes++
