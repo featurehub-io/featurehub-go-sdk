@@ -173,3 +173,43 @@ func TestAReadForGoldStartedAsPaidsFeaturesArrive(t *testing.T) {
 		assert.Equal(t, "gold value", <-gold)
 	}
 }
+
+// changingSource is an application's own connection that has something done as it is told of the paid plan:
+type changingSource struct {
+	planSource
+	onPaid func()
+}
+
+func (s *changingSource) ContextChange(header string) {
+	s.planSource.ContextChange(header)
+	if header == paidHeader {
+		s.onPaid()
+	}
+}
+
+// An application's own connection, as it is told of the paid plan, has the plan changed to gold (on another goroutine, which it doesn't
+// wait for): gold is the last context it is told, and the active one.
+func TestAPlanChangedByTheConnectionItself(t *testing.T) {
+	for name, change := range map[string]func(config *Config){
+		"read": func(config *Config) { readPastry(config, "gold") },
+		"Init": func(config *Config) { _ = config.Init(planContext("gold")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			source := &changingSource{}
+			config := NewConfig("http://isaan.example", serverEvaluatedKey, func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+				source.repository = repository
+				return source, nil
+			}).ActiveRest(time.Hour)
+			t.Cleanup(config.Shutdown)
+			config.WithWaitForData(100 * time.Millisecond)
+			changed := make(chan struct{})
+			source.onPaid = func() { go func() { defer close(changed); change(config) }() }
+			require.Error(t, config.Init(planContext("paid")), "its features never come")
+			<-changed
+			assert.Equal(t, goldHeader, config.context.activeHeader())
+			source.mu.Lock()
+			defer source.mu.Unlock()
+			assert.Equal(t, goldHeader, source.asked[len(source.asked)-1])
+		})
+	}
+}

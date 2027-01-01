@@ -7,8 +7,12 @@ type EdgeClient interface {
 	Poll() error
 	// ContextChange - support for Server Side Evaluation, changes the header to match. Whatever a request for an earlier
 	// context brings must be ignored: ReceiverFor does so. Cancel that request if it is still in flight, so that this one
-	// needn't wait for it. It must not block, or use the provider, which may hold a lock. (A RequestReporter whose only request has failed, with a polling
-	// interval of 0, is given "" to ask again when Init is called again, though it is never sent a context)
+	// needn't wait for it. The provider holds a lock as it calls this, to keep changes in order: start the request and return. It
+	// must not block, use the provider, or wait for another goroutine that does (but may start one).
+	//
+	// It can be given the context it already has. If that one's features have come, or its request is in flight, it needs
+	// no other; if the request failed, ask again. (A RequestReporter with a polling interval of 0 that has brought no features
+	// is told so when Init is called again after a request failed: with "" if it is never sent a context.)
 	ContextChange(header string)
 	// Close - stops and shuts down the client. No lock is held, and it is waited for no longer than WithCloseTimeout
 	Close()

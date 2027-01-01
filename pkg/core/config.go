@@ -632,9 +632,11 @@ func (c *Config) noLongerFatal() {
 // waiting for have arrived. It is until it is shut down, even once its updates have stopped for good, unless its connection has
 // been closed and Init is to make another. It waits no longer than Init may for a connection that is being made, by
 // another Init: this one then has nothing to do.
-func (c *Config) isRunning(ctx context.Context, start time.Time) bool {
+// It asks again if that is needed (askAgain), and returns ErrAnotherUser for a context (nil for a source that isn't sent it) with a
+// user key that isn't the provider's user's.
+func (c *Config) isRunning(ctx context.Context, start time.Time, sent *sentContext) (bool, error) {
 	if !c.running.Load() {
-		return false
+		return false, nil
 	}
 	var deadline <-chan time.Time
 	if c.WaitForData != nil {
@@ -643,24 +645,41 @@ func (c *Config) isRunning(ctx context.Context, start time.Time) bool {
 		deadline = timer.C
 	}
 	if !c.lockEdge(ctx.Done(), deadline) {
-		return c.succeeded.Load() // (if none has, this one may not rely on a connection that may yet fail)
+		// (if none has succeeded, this one may not rely on a connection that may yet fail)
+		if !c.succeeded.Load() {
+			return false, nil
+		}
+		return true, c.checkUser(sent)
 	}
 	defer c.edgeMu.Unlock()
-	if c.client != nil && c.ClientEvaluated() {
-		c.askAgain()
+	if c.client == nil {
+		return false, nil
 	}
-	return c.client != nil
+	if err := c.checkUser(sent); err != nil {
+		return true, err
+	}
+	c.askAgain()
+	return true, nil
 }
 
-// askAgain asks once more for the features of a source that isn't sent the context, if its connection's only request has failed:
-// with an interval of 0 nothing else does (the protocol's context_changed.initialised_again). edgeMu must be held.
+// checkUser returns ErrAnotherUser for a context with a user key that isn't the provider's user's:
+func (c *Config) checkUser(sent *sentContext) error {
+	if sent != nil && sent.user != "" && !c.isUser(sent.user) {
+		return errors.ErrAnotherUser
+	}
+	return nil
+}
+
+// askAgain asks once more for the features of the active context (if the source is sent it), if the connection has brought none and
+// its last request failed: with an interval of 0 nothing else does (the protocol's context_changed.initialised_again). edgeMu must
+// be held.
 func (c *Config) askAgain() {
 	repository := c.repo()
 	if repository == nil || c.client.Stopped() || repository.isConnection(repository.featuresBroughtBy()) {
 		return // stopped for good, or it has brought its features, whatever it reported after them
 	}
 	if c.onlyRequestFailed(c.client) != nil {
-		c.client.ContextChange("")
+		c.client.ContextChange(c.context.activeHeader())
 	}
 }
 

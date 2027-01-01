@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/open-feature/go-sdk/openfeature"
 	"github.com/sirupsen/logrus"
@@ -136,5 +137,59 @@ func TestInitOfARunningProviderAsksAgainIfNoRequestHasSucceeded(t *testing.T) {
 				assert.EqualValues(t, 2, requests.Load())
 			})
 		}
+	}
+}
+
+// ... with a server-evaluated key too: Ling, on the plan free, has a running provider whose connection is replaced, and the new one's
+// only request fails. Init asks once more for free, with no user key or their own (and whatever plan it is given), and makes no request
+// for another user, or once its features have come.
+func TestInitOfARunningProviderThatSendsTheContextAsksAgain(t *testing.T) {
+	for name, again := range map[string]openfeature.EvaluationContext{
+		"no user key": {}, "their own": onPlan("free"), "their own, on another plan": onPlan("paid"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			for mode, newConfig := range map[string]func(url string) *core.Config{
+				"active":  func(url string) *core.Config { return New(url, "default/isaan/key").ActiveRest(0) },
+				"passive": func(url string) *core.Config { return New(url, "default/isaan/key").PassiveRest(0) },
+				"active snapshot": func(url string) *core.Config {
+					return NewSnapshot(core.SnapshotOptions{URL: url + "/snapshot", SendContext: true}).ActiveRest(0)
+				},
+				"passive snapshot": func(url string) *core.Config {
+					return NewSnapshot(core.SnapshotOptions{URL: url + "/snapshot", SendContext: true}).PassiveRest(0)
+				},
+			} {
+				t.Run(mode, func(t *testing.T) {
+					var status atomic.Int64
+					status.Store(http.StatusOK)
+					server := newPlanServer(t, func(string) int { return int(status.Load()) })
+					asked := func(times int) {
+						t.Helper()
+						require.Eventually(t, func() bool { return server.counts()["free"] >= times }, time.Second, time.Millisecond)
+						time.Sleep(30 * time.Millisecond)
+						require.Equal(t, map[string]int{"free": times}, server.counts())
+					}
+					config := newConfig(server.URL)
+					t.Cleanup(config.Shutdown)
+					config.WithWaitForData(time.Second)
+					require.NoError(t, config.Init(onPlan("free")))
+					asked(1)
+					require.NoError(t, config.Init(again))
+					asked(1)
+
+					status.Store(http.StatusServiceUnavailable)
+					reconnect(config)
+					require.NoError(t, config.Init(openfeature.EvaluationContext{}), "it has features")
+					asked(2)
+					require.ErrorIs(t, config.Init(openfeature.NewEvaluationContext("chago", nil)), errors.ErrAnotherUser)
+					asked(2)
+					status.Store(http.StatusOK)
+					require.NoError(t, config.Init(again))
+					asked(3)
+					assert.Equal(t, dessertOf("free"), dessert(config, t, "free").Value)
+					require.NoError(t, config.Init(again))
+					asked(3)
+				})
+			}
+		})
 	}
 }

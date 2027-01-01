@@ -57,8 +57,8 @@ func (c *Config) Init(evaluationContext openfeature.EvaluationContext) error {
 // error, and the provider goes on serving its user. One with no user key doesn't say who the user is: the first
 // evaluation does. Once the user is known, it is refused as another user's is when Init is called again after it failed.
 //
-// While a provider is running, whatever its key, Init succeeds, changes nothing and requests nothing (except that with a
-// client-evaluated key and an interval of 0 it asks once more if the connection's only request failed): the first evaluation with the
+// While a provider is running, whatever its key, Init succeeds, changes nothing and requests nothing (except that with
+// an interval of 0 it asks once more, for the user's current context, if the connection has brought no features and its last request failed): the first evaluation with the
 // user's changed attributes asks for their features. A provider is running once it has been initialised and has features,
 // until it is shut down, even if its updates have stopped for good. If Streaming, ActiveRest or PassiveRest closed its
 // connection, only Init makes a new one (evaluations don't), with the user's context if it sends one, and waits for the features as at
@@ -93,10 +93,9 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 	}
 	// a provider that is running (and now registered for another domain, say) carries on as it is, with no request: the
 	// next evaluation with the user's changed attributes makes it (the protocol's one_user_enforced.already_running)
-	if c.isRunning(ctx, start) {
-		if sent != nil && sent.user != "" && !c.isUser(sent.user) {
-			return c.initError(errors.ErrAnotherUser)
-		}
+	if running, err := c.isRunning(ctx, start, sent); err != nil {
+		return c.initError(err)
+	} else if running {
 		return nil
 	}
 	if err := c.connectWithin(ctx, start, sent); err != nil {
