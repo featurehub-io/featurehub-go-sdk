@@ -6,6 +6,7 @@ import (
 	goerrors "errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"time"
 
@@ -56,7 +57,8 @@ func (c *Config) Init(evaluationContext openfeature.EvaluationContext) error {
 // error, and the provider goes on serving its user. One with no user key doesn't say who the user is: the first
 // evaluation does. Once the user is known, it is refused as another user's is when Init is called again after it failed.
 //
-// While a provider is running, whatever its key, Init succeeds, changes nothing and requests nothing: the first evaluation with the
+// While a provider is running, whatever its key, Init succeeds, changes nothing and requests nothing (except that with
+// an interval of 0 it asks once more, for the user's current context, if the connection has brought no features and its last request failed): the first evaluation with the
 // user's changed attributes asks for their features. A provider is running once it has been initialised and has features,
 // until it is shut down, even if its updates have stopped for good. If Streaming, ActiveRest or PassiveRest closed its
 // connection, only Init makes a new one (evaluations don't), with the user's context if it sends one, and waits for the features as at
@@ -64,7 +66,7 @@ func (c *Config) Init(evaluationContext openfeature.EvaluationContext) error {
 //
 // It fails with a PROVIDER_FATAL error if FeatureHub stops the connection for good (e.g. the SDK key is rejected)
 // or the config is invalid or shut down (a new provider is then needed). If a new connection of a running provider is
-// stopped, the error is an ordinary one, and the features held go on being served. If the features just have not arrived in time,
+// stopped, or its new settings are invalid, the error is an ordinary one, and the features held go on being served. If the features just have not arrived in time,
 // or ctx is cancelled, it fails with an ordinary error, the connection carries on, and the provider emits PROVIDER_READY
 // when they do.
 func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeature.EvaluationContext) error {
@@ -87,13 +89,13 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 			}
 		}
 		sent = newSentContext(fhContext)
+		sent.call = c.context.calls.Add(1)
 	}
 	// a provider that is running (and now registered for another domain, say) carries on as it is, with no request: the
 	// next evaluation with the user's changed attributes makes it (the protocol's one_user_enforced.already_running)
-	if c.runningClient() != nil {
-		if sent != nil && sent.user != "" && !c.isUser(sent.user) {
-			return c.initError(errors.ErrAnotherUser)
-		}
+	if running, err := c.isRunning(ctx, start, sent); err != nil {
+		return c.initError(err)
+	} else if running {
 		return nil
 	}
 	if err := c.connectWithin(ctx, start, sent); err != nil {
@@ -109,7 +111,50 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 		}
 	}
 	c.running.Store(true)
+	if err := c.leftWithNoConnection(ctx, start); err != nil {
+		return err
+	}
+	c.succeeded.Store(true)
 	return nil
+}
+
+// leftWithNoConnection is the error of an Init whose connection was closed as it was made, with none made since: the provider has
+// features, but nothing will update them until another Init makes a connection. That one's features make it READY. (If another
+// Init is still making it when this one's time runs out, that is an error too, as it may yet fail. Not for
+// a provider an Init has succeeded for before, which carries on with its features: what makes the connection says if it can't be made.)
+func (c *Config) leftWithNoConnection(ctx context.Context, start time.Time) error {
+	var deadline <-chan time.Time
+	if c.WaitForData != nil {
+		timer := time.NewTimer(*c.WaitForData - time.Since(start))
+		defer timer.Stop()
+		deadline = timer.C
+	}
+	if !c.lockEdge(ctx.Done(), deadline) {
+		if c.succeeded.Load() {
+			return nil
+		}
+		c.readyMu.Lock()
+		defer c.readyMu.Unlock()
+		if repository := c.repo(); repository != nil && repository.isConnection(repository.featuresBroughtBy()) {
+			return nil // the new connection has brought its features already
+		}
+		c.announceContext = true
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return c.notReadyInTime()
+	}
+	defer c.edgeMu.Unlock()
+	switch {
+	case c.closed.Load():
+		return c.initError(errors.NewErrConfigClosed())
+	case c.client != nil:
+		return nil
+	}
+	c.readyMu.Lock()
+	c.announceContext = true
+	c.readyMu.Unlock()
+	return generalError(errors.NewErrEdgeStopped(errors.ErrClientClosed))
 }
 
 // connectWithin is connect, waiting no longer than Init may (until ctx is done, or WaitForData from start runs out):
@@ -189,19 +234,20 @@ func (c *Config) waitForContext(ctx context.Context, start time.Time, header str
 		if repository == nil {
 			return c.initError(errors.NewErrConfigClosed())
 		}
-		_, signal := c.context.channels()
+		signal := c.context.arrival()
 		if repository.featuresFor(header) || repository.featuresFor(c.context.activeHeader()) {
 			return nil
 		}
-		client := c.currentEdgeClient()
-		if client == nil || client.Stopped() {
-			if c.closed.Load() {
-				return c.initError(errors.NewErrConfigClosed())
+		if client, known := c.tryEdgeClient(); known {
+			if client == nil || client.Stopped() {
+				if c.closed.Load() {
+					return c.initError(errors.NewErrConfigClosed())
+				}
+				return general("can't be fetched: the source has stopped")
 			}
-			return general("can't be fetched: the source has stopped")
-		}
-		if err := c.onlyRequestFailed(client); err != nil {
-			return c.gaveUpOnContext(repository, general("did not arrive: "+err.Error()))
+			if err := c.onlyRequestFailed(client); err != nil {
+				return c.gaveUpOnContext(repository, general("did not arrive: "+err.Error()))
+			}
 		}
 		c.pollIfPassive()
 		select {
@@ -231,15 +277,16 @@ func (c *Config) gaveUpOnContext(repository *ClientFeatureHubRepository, err err
 // config is invalid or shut down) a PROVIDER_FATAL one:
 func (c *Config) initError(err error) error {
 	var stopped *errors.ErrEdgeStopped
-	if goerrors.As(err, &stopped) && c.running.Load() {
-		// a running provider whose new connection was refused goes on serving the features it has, and OpenFeature would
-		// answer reads of a fatal one itself (the protocol's one_user_enforced.already_running)
+	var badConfig *errors.ErrBadConfig
+	if (goerrors.As(err, &stopped) || goerrors.As(err, &badConfig)) && c.running.Load() && !c.closed.Load() {
+		// a running provider whose new connection was refused, or can't be made with its new settings, goes on serving
+		// the features it has, and OpenFeature would answer reads of a fatal one itself (the protocol's
+		// one_user_enforced.already_running)
 		return &providerInitError{
 			init:  &openfeature.ProviderInitError{ErrorCode: openfeature.GeneralCode, Message: err.Error()},
 			cause: err,
 		}
 	}
-	var badConfig *errors.ErrBadConfig
 	var closed *errors.ErrConfigClosed
 	if goerrors.As(err, &stopped) || goerrors.As(err, &badConfig) || goerrors.As(err, &closed) {
 		return &providerInitError{
@@ -295,10 +342,19 @@ func (c *Config) waitForData(ctx context.Context, start time.Time) error {
 		if c.closed.Load() {
 			return c.initError(errors.NewErrConfigClosed())
 		}
-		if err := c.edgeStopped(); err != nil {
-			return c.initError(err)
-		}
-		if client := c.currentEdgeClient(); client != nil {
+		if client, known := c.tryEdgeClient(); known {
+			if client == nil {
+				if c.closed.Load() {
+					return c.initError(errors.NewErrConfigClosed())
+				}
+				// its connection was closed, and only another Init makes a new one
+				return c.gaveUp(generalError(errors.NewErrEdgeStopped(errors.ErrClientClosed)))
+			}
+			if client.Stopped() {
+				if err := c.stopError(client); err != nil {
+					return c.initError(err)
+				}
+			}
 			if err := c.onlyRequestFailed(client); err != nil {
 				return c.gaveUp(generalError(err))
 			}
@@ -364,34 +420,60 @@ func (c *Config) featuresReady() {
 	announce := c.announceReady
 	if announce {
 		c.running.Store(true)
+		c.succeeded.Store(true)
 	}
 	c.readyMu.Unlock()
 
-	if announce {
-		c.emitReady()
+	c.eventsMu.Lock()
+	defer c.eventsMu.Unlock()
+	if announce && c.replacedEnd == nil { // (otherwise contextFeatures, called next, knows whose features they are)
+		c.sendReady()
 	}
 }
 
-func (c *Config) emitReady() {
-	c.emitAfterInit(openfeature.Event{
+// sendReady emits PROVIDER_READY, which is also the news that a connection replacing a stopped one has its features.
+// eventsMu must be held, so that a connection that stops meanwhile is reported after it, or, if it was
+// before it, isn't followed by READY:
+func (c *Config) sendReady() {
+	c.replacedEnd = nil
+	if c.stale != nil {
+		return
+	}
+	c.sendAfterInit(openfeature.Event{
 		EventType:            openfeature.ProviderReady,
 		ProviderEventDetails: openfeature.ProviderEventDetails{Message: "FeatureHub features have arrived"},
 	})
 }
 
+func isStale(event openfeature.Event) bool { return event.EventType == openfeature.ProviderStale }
+
+// dropHeldReady drops a PROVIDER_READY held until after Init, as it is no longer so. eventsMu must be held:
+func (c *Config) dropHeldReady() {
+	c.heldEvents = slices.DeleteFunc(c.heldEvents, func(held openfeature.Event) bool { return held.EventType == openfeature.ProviderReady })
+}
+
 // contextFeatures is called (by the repository) when a full set of features has arrived. It wakes whatever waits for a
-// context's features, and emits PROVIDER_READY if an Init has given up waiting for them:
-func (c *Config) contextFeatures() {
+// context's features, and emits PROVIDER_READY if an Init has given up waiting for them, or if they are the first of a
+// connection that replaced one that had stopped for good (the protocol's transport.replaced_connection.starts_afresh).
+// connection is the one they came from (0 if it isn't known), as news of an earlier one's can be late:
+func (c *Config) contextFeatures(connection int) {
 	c.readyMu.Lock()
 	announce := false
 	if repository := c.repo(); c.announceContext && repository != nil && repository.featuresFor(c.context.activeHeader()) {
 		announce, c.announceContext = true, false
 		c.running.Store(true)
+		c.succeeded.Store(true)
 	}
 	c.readyMu.Unlock()
-	if announce {
-		c.emitReady()
+	c.eventsMu.Lock()
+	if c.replacedEnd != nil {
+		// whatever Init gave up waiting for, only the replacement's own features make the provider READY
+		announce = connection == 0 || connection == c.replacedBy
 	}
+	if announce {
+		c.sendReady()
+	}
+	c.eventsMu.Unlock()
 	c.context.arrived()
 }
 
@@ -444,16 +526,6 @@ func (c *Config) send(event openfeature.Event) {
 	}
 }
 
-// edgeStopped returns the error for an edge client that has stopped for good (see stopError), or nil:
-func (c *Config) edgeStopped() error {
-	c.edgeMu.Lock()
-	defer c.edgeMu.Unlock()
-	if c.client != nil && c.client.Stopped() {
-		return c.stopError(c.client)
-	}
-	return nil
-}
-
 // afterInitDelay is how long after Init returns an event that changes the provider's state is held: OpenFeature records
 // Init's result (READY, or ERROR) on its own goroutine once Init returns, which would otherwise replace the state of an
 // event it had already read from the event channel.
@@ -464,6 +536,11 @@ const afterInitDelay = 100 * time.Millisecond
 func (c *Config) emitAfterInit(event openfeature.Event) {
 	c.eventsMu.Lock()
 	defer c.eventsMu.Unlock()
+	c.sendAfterInit(event)
+}
+
+// sendAfterInit is emitAfterInit. eventsMu must be held:
+func (c *Config) sendAfterInit(event openfeature.Event) {
 	if c.initsRunning > 0 || c.settling > 0 || len(c.heldEvents) > 0 {
 		c.hold(event)
 		return
@@ -473,7 +550,8 @@ func (c *Config) emitAfterInit(event openfeature.Event) {
 
 // initStarted records an Init starting, and returns the function to call when it returns. The events held are then
 // emitted, once OpenFeature has recorded its result. A provider that has gone stale says so again (it may be registered
-// for another domain), as OpenFeature has just made it READY:
+// for another domain), as OpenFeature has just made it READY. So does one whose stopped connection has been replaced by one
+// that has no features yet:
 func (c *Config) initStarted() func() {
 	c.eventsMu.Lock()
 	defer c.eventsMu.Unlock()
@@ -484,8 +562,12 @@ func (c *Config) initStarted() func() {
 		defer c.eventsMu.Unlock()
 		c.initsRunning--
 		c.settling++
-		if staleAlready && c.stale != nil {
-			c.hold(*c.stale)
+		stale := c.stale
+		if !staleAlready || stale == nil {
+			stale = c.replacedEnd
+		}
+		if stale != nil && isStale(*stale) && !slices.ContainsFunc(c.heldEvents, isStale) {
+			c.hold(*stale)
 		}
 		time.AfterFunc(afterInitDelay, func() {
 			c.eventsMu.Lock()
@@ -648,12 +730,19 @@ func (c *Config) resolve(ctx context.Context, flag string, flatCtx openfeature.F
 	case repository == nil:
 		return failure(openfeature.NewProviderFatalResolutionError(shutDownMessage), nil)
 	case c.failed.Load():
-		return failure(openfeature.NewProviderFatalResolutionError("FeatureHub rejected this API key, or the environment no longer exists."), nil)
+		return failure(openfeature.NewProviderFatalResolutionError(rejectedMessage), nil)
 	case !repository.IsReady():
-		// even a resolution that fails says who the user is, once the provider has been given a context to start with
+		// Even a resolution that fails says who the user is, once the provider has been given a context to start with. One with
+		// a changed context asks for its features, below, and waits for them, as any after it for that context does. (The first
+		// context's Init has waited for.)
 		if !c.ClientEvaluated() && c.context.active.Load() != nil {
-			if fhContext, err := mapEvaluationContext("", flatCtx); err == nil && !c.isUser(fhContext.Userkey) {
-				return anotherUser()
+			if fhContext, err := mapEvaluationContext("", flatCtx); err == nil {
+				if !c.isUser(fhContext.Userkey) {
+					return anotherUser()
+				}
+				if c.context.asked.Load() || newSentContext(fhContext).header != c.context.activeHeader() {
+					break
+				}
 			}
 		}
 		c.pollIfPassive()
@@ -723,6 +812,9 @@ func (c *Config) resolve(ctx context.Context, flag string, flatCtx openfeature.F
 	}
 	return resolved(value, strategyID, false, feature)
 }
+
+// rejectedMessage is the error of an evaluation once FeatureHub has rejected the provider before it had features:
+const rejectedMessage = "FeatureHub rejected this API key, or the environment no longer exists."
 
 // shutDownMessage is the error of everything asked of a provider that has been shut down:
 const shutDownMessage = "the FeatureHub provider has been shut down: create a new provider"

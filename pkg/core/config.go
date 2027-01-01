@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	goerrors "errors"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/limits"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/internal/safe"
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/errors"
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/interfaces"
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
@@ -43,7 +45,9 @@ const eventBufferSize = 256
 // Config is a FeatureHub OpenFeature provider and its configuration (see interfaces.FeatureHubConfig). Make one
 // with client.New, set its options, and register it with OpenFeature, which calls Init and Shutdown.
 type Config struct {
-	LogLevel          logrus.Level // Logging level (default is "info")
+	LogLevel logrus.Level // Logging level (default is "info")
+	// Logger is what the SDK logs to. It can be called with a lock held, or before a request or retry is made, so a hook or writer
+	// of its own must not use the SDK, or wait for another goroutine that does, and one that blocks holds the SDK up.
 	Logger            *logrus.Logger
 	SDKKey            string                    // SDK key (copied from the UI), in the format "{namedCache}/environmentID/APIKey"
 	additionalSDKKeys []string                  // extra SDK keys appended to polling requests
@@ -55,7 +59,7 @@ type Config struct {
 	closeTimeout      time.Duration             // the longest Shutdown waits for work in progress; DefaultCloseTimeout if zero or less
 	EdgeProvider      EdgeProviderFunc
 	requestedEdgeType atomic.Value      // models.EdgeType, written under edgeMu but read lock-free by feature reads
-	timeout           time.Duration     // timeout if using polling
+	timeout           atomic.Int64      // the polling interval (a time.Duration)
 	sseReadTimeout    time.Duration     // how long a streaming connection may go without receiving data before reconnecting
 	sseConnectTimeout time.Duration     // how long opening a streaming connection may take
 	modeInCode        bool              // Streaming, ActiveRest or PassiveRest was called, so the environment's mode is not used
@@ -74,7 +78,8 @@ type Config struct {
 	context           singleContext                       // the one active context, for a source that is sent it
 	user              atomic.Pointer[string]              // the one user's key ("" is anonymous), for a source that is sent the context (nil: not known yet)
 	initialised       bool                                // an Init has started, for a source that is sent the context: guarded by edgeMu
-	running           atomic.Bool                         // an Init has succeeded, or its features have arrived since
+	running           atomic.Bool                         // it has been initialised and has features to serve
+	succeeded         atomic.Bool                         // an Init has succeeded, or its features have arrived since (running can be true before)
 	failed            atomic.Bool                         // the source rejected the provider before it had features: evaluations are PROVIDER_FATAL
 	stopMu            sync.Mutex                          // makes ending a connection and reporting that it stopped take turns; taken after edgeMu, never before
 	eventsMu          sync.Mutex                          // guards the fields below, and keeps events in order
@@ -82,6 +87,8 @@ type Config struct {
 	settling          int                                 // Inits that returned less than afterInitDelay ago
 	heldEvents        []openfeature.Event                 // events waiting for Init's result to be recorded (see emitAfterInit)
 	stale             *openfeature.Event                  // the PROVIDER_STALE, once the source has stopped for good
+	replacedEnd       *openfeature.Event                  // how the connection a new one replaced had ended, until the new one's features arrive
+	replacedBy        int                                 // the connection of that new one
 	// Snapshot, if set, makes the provider get its features from a snapshot server (your own server re-serving
 	// FeatureHub's features, see the snapshot package) instead of from FeatureHub: ServerAddress and SDKKey must
 	// then be empty. Set it before the provider is registered.
@@ -128,7 +135,6 @@ func NewConfig(serverAddress, sdkKey string, edgeProvider EdgeProviderFunc) *Con
 		SDKKey:            sdkKey,
 		ServerAddress:     serverAddress,
 		EdgeProvider:      edgeProvider,
-		timeout:           timeout,
 		sseReadTimeout:    EnvOrDefaultDuration(EnvSSEReadTimeout, DefaultSSEReadTimeout),
 		sseConnectTimeout: EnvOrDefaultDuration(EnvSSEConnectTimeout, DefaultSSEConnectTimeout),
 		reconnectPolicy:   DefaultReconnectPolicy(),
@@ -140,6 +146,7 @@ func NewConfig(serverAddress, sdkKey string, edgeProvider EdgeProviderFunc) *Con
 	config.reconnectPolicy.MaxDelay = EnvOrDefaultDuration(EnvSSEMaxRetryDelay, DefaultSSEMaxRetryDelay)
 	config.reconnectPolicy.Multiplier = envOrDefaultMultiplier(EnvSSEBackoffMultiplier, DefaultReconnectMultiplier)
 	config.requestedEdgeType.Store(defaultEdge)
+	config.timeout.Store(int64(timeout))
 	return config
 }
 
@@ -299,17 +306,45 @@ func (c *Config) passiveEdgeClient() interfaces.EdgeClient {
 	return c.client
 }
 
-// closeEdge closes and discards the edge client. edgeMu must be held:
-func (c *Config) closeEdge() {
-	if c.client != nil {
-		c.client.Close()
-		c.client = nil
-		if state := c.state.Load(); state != nil {
-			c.stopMu.Lock()
-			state.repository.newConnection()
-			c.stopMu.Unlock()
+// takeEdge discards the edge client, and returns what closes it, for up to timeout. Nothing it reports from now on counts. edgeMu
+// must be held, and must not be when it is closed: an application's own may use the provider as it closes, or wait for a goroutine
+// that does (the protocol's connection_events.no_locks).
+func (c *Config) takeEdge(timeout time.Duration) func() {
+	client := c.client
+	if client == nil {
+		return func() {}
+	}
+	c.client = nil
+	if state := c.state.Load(); state != nil {
+		c.stopMu.Lock()
+		state.repository.newConnection()
+		c.stopMu.Unlock()
+	}
+	return func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			closeSafely(c.Logger, "a connection", client.Close)
+		}()
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			c.Logger.WithField("timeout", timeout).Warn("a connection was still closing when the timeout ran out")
 		}
 	}
+}
+
+// closeSafely closes something the application may have supplied. A panic is logged, so that the rest are still closed (the
+// protocol's connection_events.closing); only its type is, as its text could have anything in it.
+func closeSafely(logger *logrus.Logger, what string, closing func()) {
+	defer func() {
+		if recovered := recover(); recovered != nil && logger != nil {
+			logger.Errorf("%s panicked as it was closed (%T)", what, recovered)
+		}
+	}()
+	closing()
 }
 
 // Shutdown (called by OpenFeature when the provider is replaced or shut down) closes the edge client, releases all
@@ -317,35 +352,49 @@ func (c *Config) closeEdge() {
 // Idempotent: a Shutdown while another is running waits for it to finish. Interceptors are closed without any lock held, so their Close may call back into the
 // config (which is then closed). Every wait is bounded by CloseTimeout (logged when it runs out), so
 // an interceptor whose Close hangs, or calls Shutdown itself, delays Shutdown by at most that long. An Init or an evaluation
-// that is waiting for features stops waiting.
+// that is waiting for features stops waiting. If an edge provider is still making a connection when the wait runs out, the rest
+// is done, and that connection closed, once it has been made.
 func (c *Config) Shutdown() {
 	timeout := c.CloseTimeout()
-	c.edgeMu.Lock()
-	if c.closed.Load() {
+	c.closed.Store(true)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	if !c.lockEdge(nil, timer.C) {
+		c.Logger.WithField("timeout", timeout).Warn("a connection was still being made when Shutdown's timeout ran out: it will be closed once it has been made")
+		go func() {
+			c.edgeMu.Lock()
+			c.shutdown(timeout)
+		}()
+		return
+	}
+	c.shutdown(timeout)
+}
+
+// shutdown closes the config, or waits for another Shutdown that is doing so. edgeMu must be held, and is released:
+func (c *Config) shutdown(timeout time.Duration) {
+	if c.closeDone != nil {
 		done := c.closeDone
 		c.edgeMu.Unlock()
-		if done != nil {
-			timer := time.NewTimer(timeout)
-			defer timer.Stop()
-			select {
-			case <-done:
-			case <-timer.C:
-				c.Logger.WithField("timeout", timeout).Warn("another Shutdown was still running when the timeout ran out")
-			}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			c.Logger.WithField("timeout", timeout).Warn("another Shutdown was still running when the timeout ran out")
 		}
 		return
 	}
-	c.closed.Store(true)
 	done := make(chan struct{})
 	c.closeDone = done
 	defer close(done)
-	c.closeEdge()
+	closeClient := c.takeEdge(timeout)
 
 	c.repoMu.Lock()
 	state := c.state.Swap(nil)
 	c.repoMu.Unlock()
 	c.edgeMu.Unlock()
 	c.context.arrived() // wakes the evaluations waiting for a context's features
+	closeClient()
 
 	if state != nil {
 		state.repository.closeWithin(timeout)
@@ -357,11 +406,14 @@ func (c *Config) Shutdown() {
 // validation fails.
 func (c *Config) PassiveRest(interval time.Duration) *Config {
 	c.edgeMu.Lock()
-	defer c.edgeMu.Unlock()
-	c.closeEdge()
+	closeOld := c.takeEdge(c.CloseTimeout())
+	defer func() {
+		c.edgeMu.Unlock()
+		closeOld()
+	}()
 	c.modeInCode = true
 	c.requestedEdgeType.Store(models.EdgePassiveRest)
-	c.timeout = interval
+	c.timeout.Store(int64(interval))
 	return c
 }
 
@@ -370,21 +422,27 @@ func (c *Config) PassiveRest(interval time.Duration) *Config {
 // validation fails.
 func (c *Config) ActiveRest(timeout time.Duration) *Config {
 	c.edgeMu.Lock()
-	defer c.edgeMu.Unlock()
-	c.closeEdge()
+	closeOld := c.takeEdge(c.CloseTimeout())
+	defer func() {
+		c.edgeMu.Unlock()
+		closeOld()
+	}()
 	c.modeInCode = true
 	c.requestedEdgeType.Store(models.EdgeActiveRest)
-	c.timeout = timeout
+	c.timeout.Store(int64(timeout))
 	return c
 }
 
 func (c *Config) Streaming() *Config {
 	c.edgeMu.Lock()
-	defer c.edgeMu.Unlock()
-	c.closeEdge()
+	closeOld := c.takeEdge(c.CloseTimeout())
+	defer func() {
+		c.edgeMu.Unlock()
+		closeOld()
+	}()
 	c.modeInCode = true
 	c.requestedEdgeType.Store(models.EdgeStreaming)
-	c.timeout = time.Millisecond * 0
+	c.timeout.Store(0)
 	return c
 }
 
@@ -409,9 +467,18 @@ func (c *Config) stopError(client interfaces.EdgeClient) error {
 // one. It returns ErrEdgeStopped if the client has stopped for good, ErrAnotherUser for a context that is not the
 // user's, and ErrConfigClosed if the config is shut down meanwhile:
 func (c *Config) connect(sent *sentContext) error {
-	client, err := c.edgeClientFor(sent)
+	client, connection, err := c.edgeClientFor(sent)
 	if client == nil || err != nil {
 		return err
+	}
+	// It may be replaced as it is made or connects, and has then been closed. That says nothing about the one that replaced it,
+	// which Init waits for instead (the protocol's connection_events.superseded):
+	superseded := func() bool {
+		repository := c.repo()
+		return repository != nil && !repository.isConnection(connection)
+	}
+	if superseded() {
+		return nil
 	}
 
 	// Connect runs without edgeMu, as it can wait for data. Another goroutine (e.g. OpenFeature replacing the
@@ -421,6 +488,9 @@ func (c *Config) connect(sent *sentContext) error {
 	if c.closed.Load() {
 		return errors.NewErrConfigClosed()
 	}
+	if superseded() {
+		return nil
+	}
 	// the client may have stopped while connecting (e.g. a rejected first poll, or edge.stale)
 	if client.Stopped() {
 		return c.stopError(client)
@@ -429,16 +499,17 @@ func (c *Config) connect(sent *sentContext) error {
 	return nil
 }
 
-// edgeClientFor returns a new edge client that needs connecting, or nil if there is already a client (which is
+// edgeClientFor returns a new edge client that needs connecting (and its connection), or nil if there is already a client (which is
 // sent the context). It returns ErrEdgeStopped if the client has stopped. Streaming(), ActiveRest() and
 // PassiveRest() discard the client, so the next connect makes a new one:
-func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, error) {
+func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, int, error) {
 	c.edgeMu.Lock()
 	defer c.edgeMu.Unlock()
 
 	if c.closed.Load() {
-		return nil, errors.NewErrConfigClosed()
+		return nil, 0, errors.NewErrConfigClosed()
 	}
+	sameContext := false
 	if sent != nil {
 		// a context with no user key is nobody's while the user isn't known (it doesn't say who the user is), and another
 		// user's once one with a key is, if the provider isn't running as its earlier Init failed (the protocol's
@@ -451,75 +522,244 @@ func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, error)
 			sent = &sentContext{header: c.context.activeHeader(), attributes: c.ContextAttributes(), user: *user}
 		}
 		if (sent.user != "" || c.user.Load() != nil) && !c.isUser(sent.user) {
-			return nil, errors.ErrAnotherUser
+			return nil, 0, errors.ErrAnotherUser
 		}
 		c.initialised = true
-		if sent.header == "" {
+		overtaken := sent.call != 0 && sent.call < c.context.activeCall
+		if overtaken {
+			// The user's context has been changed since this Init was called (it may even have given up waiting, before it got
+			// here): the newer one stays, and an edge client there is has been told of it (requests.changed_by_a_listener)
+			if c.client != nil && !c.client.Stopped() {
+				return nil, 0, nil
+			}
+			sent = &sentContext{header: c.context.activeHeader(), attributes: c.ContextAttributes()}
+		} else if sent.header == "" {
 			// one with nothing in it doesn't replace an anonymous user's (when the connection has been replaced, say)
 			sent = &sentContext{header: c.context.activeHeader(), attributes: c.ContextAttributes()}
 		}
+		active := c.context.active.Load()
+		sameContext = active != nil && *active == sent.header
 		c.setActiveContext(sent)
+		if !overtaken {
+			c.context.asked.Store(false)
+		}
+		if sent.call != 0 {
+			c.context.activeCall, c.context.initCall = sent.call, sent.call
+		}
 	}
 
 	// An existing edge client is already connected, so it is not connected again. One that has stopped for good
 	// stays stopped: an error, unless the server told it to stop after it had the features (stale):
 	if c.client != nil {
 		if c.client.Stopped() {
-			return nil, c.stopError(c.client)
+			return nil, 0, c.stopError(c.client)
 		}
-		if sent != nil {
+		// (one that has answered for this context isn't told it again)
+		if sent != nil && !(sameContext && c.answered(sent.header)) {
 			c.client.ContextChange(sent.header)
 		}
-		return nil, nil
+		if sent == nil {
+			c.askAgain()
+		}
+		return nil, 0, nil
 	}
 
 	// closed was checked under edgeMu, which Close needs, so the repository is never nil here
 	repository := c.repo()
-	client, err := c.EdgeProvider(c, &connectionRepository{ClientFeatureHubRepository: repository, connection: c.newConnection(repository)})
+	connection, undo := c.newConnection(repository)
+	client, err := c.EdgeProvider(c, &connectionRepository{ClientFeatureHubRepository: repository, connection: connection})
+	if err == nil && client == nil {
+		err = errors.NewErrBadConfig("the edge provider returned no edge client")
+	}
 	if err != nil {
-		return nil, err
+		undo()
+		return nil, 0, err
 	}
 	c.client = client
+	if c.closed.Load() { // a Shutdown that is waiting for edgeMu, or gave up waiting, closes it
+		return nil, 0, errors.NewErrConfigClosed()
+	}
 
 	// the client may be stopped before it connects (e.g. the server rejected the SDK key on the first request, or
 	// answered with a 236 and the features)
 	if client.Stopped() {
-		return nil, c.stopError(client)
+		return nil, 0, c.stopError(client)
 	}
+
+	c.noLongerFatal()
 
 	if sent != nil {
 		client.ContextChange(sent.header)
 	}
-	return client, nil
+	return client, connection, nil
 }
 
-// runningClient is the edge client if the provider is running: an Init has succeeded, or the features it gave up waiting for
-// have arrived. It is until it is shut down, even once its updates have stopped for good. If it isn't running, or its
-// connection has been closed and Init is to make another, this is nil.
-func (c *Config) runningClient() interfaces.EdgeClient {
-	c.edgeMu.Lock()
-	defer c.edgeMu.Unlock()
-	if !c.running.Load() {
-		return nil
+// answered reports whether the features held are for a context, and came from the current connection (or it isn't known where
+// they came from):
+func (c *Config) answered(header string) bool {
+	repository := c.repo()
+	if repository == nil || !repository.IsReady() || !repository.featuresFor(header) {
+		return false
 	}
-	return c.client
+	connection := repository.featuresBroughtBy()
+	return connection == 0 || repository.isConnection(connection)
+}
+
+// noLongerFatal reports an ordinary error for a provider that was fatal, as its connection was rejected before it had any
+// features, once that connection has been replaced: OpenFeature gives a fatal provider no evaluations, and with passive polling
+// only an evaluation asks again once a request has failed (the protocol's transport.replaced_connection.starts_afresh). It is
+// told at once, even while an Init runs: if OpenFeature reads it after it has recorded that Init's success, the READY that
+// contextFeatures sends for the replacement follows it.
+func (c *Config) noLongerFatal() {
+	c.stopMu.Lock()
+	defer c.stopMu.Unlock()
+	c.eventsMu.Lock()
+	defer c.eventsMu.Unlock()
+	// (not if the new connection has already ended, or brought its features)
+	if c.replacedEnd == nil || c.replacedEnd.EventType != openfeature.ProviderError {
+		return
+	}
+	c.send(openfeature.Event{
+		EventType: openfeature.ProviderError,
+		ProviderEventDetails: openfeature.ProviderEventDetails{
+			Message:   "The connection that was rejected has been replaced, and the new one has no features yet",
+			ErrorCode: openfeature.GeneralCode,
+		},
+	})
+}
+
+// isRunning reports whether the provider is running and has a connection: an Init has succeeded, or the features it gave up
+// waiting for have arrived. It is until it is shut down, even once its updates have stopped for good, unless its connection has
+// been closed and Init is to make another. It waits no longer than Init may for a connection that is being made, by
+// another Init: this one then has nothing to do.
+// It asks again if that is needed (askAgain), and returns ErrAnotherUser for a context (nil for a source that isn't sent it) with a
+// user key that isn't the provider's user's.
+func (c *Config) isRunning(ctx context.Context, start time.Time, sent *sentContext) (bool, error) {
+	if !c.running.Load() {
+		return false, nil
+	}
+	var deadline <-chan time.Time
+	if c.WaitForData != nil {
+		timer := time.NewTimer(*c.WaitForData - time.Since(start))
+		defer timer.Stop()
+		deadline = timer.C
+	}
+	if !c.lockEdge(ctx.Done(), deadline) {
+		// (if none has succeeded, this one may not rely on a connection that may yet fail)
+		if !c.succeeded.Load() {
+			return false, nil
+		}
+		return true, c.checkUser(sent)
+	}
+	defer c.edgeMu.Unlock()
+	if c.client == nil {
+		return false, nil
+	}
+	if err := c.checkUser(sent); err != nil {
+		return true, err
+	}
+	c.askAgain()
+	return true, nil
+}
+
+// checkUser returns ErrAnotherUser for a context with a user key that isn't the provider's user's:
+func (c *Config) checkUser(sent *sentContext) error {
+	if sent != nil && sent.user != "" && !c.isUser(sent.user) {
+		return errors.ErrAnotherUser
+	}
+	return nil
+}
+
+// askAgain asks once more for the features of the active context (if the source is sent it), if the connection has brought none and
+// its last request failed: with an interval of 0 nothing else does (the protocol's context_changed.initialised_again). edgeMu must
+// be held.
+func (c *Config) askAgain() {
+	repository := c.repo()
+	if repository == nil || c.client.Stopped() || repository.isConnection(repository.featuresBroughtBy()) {
+		return // stopped for good, or it has brought its features, whatever it reported after them
+	}
+	if c.onlyRequestFailed(c.client) != nil {
+		c.client.ContextChange(c.context.activeHeader())
+	}
 }
 
 // newConnection forgets how an earlier edge client stopped (it was rejected, or the environment was stale), as a new one
-// starts afresh, and returns the new one's connection (see connectionRepository). Nothing the earlier one still brings or
-// reports counts from here on:
-func (c *Config) newConnection(repository *ClientFeatureHubRepository) int {
+// starts afresh (the protocol's transport.replaced_connection.starts_afresh), and returns the new one's connection (see
+// connectionRepository). Nothing the earlier one still brings or reports counts from here on. The provider is as up to date
+// as it was until the new one's features arrive, which contextFeatures announces. If the new one can't be made, undo puts
+// everything back.
+func (c *Config) newConnection(repository *ClientFeatureHubRepository) (connection int, undo func()) {
 	c.stopMu.Lock()
 	defer c.stopMu.Unlock()
-	c.failed.Store(false)
+	failed := c.failed.Swap(false)
 	c.eventsMu.Lock()
+	defer c.eventsMu.Unlock()
+	stale, replacedEnd := c.stale, c.replacedEnd
+	switch {
+	case stale != nil:
+		c.replacedEnd = stale
+	case failed:
+		c.replacedEnd = &openfeature.Event{EventType: openfeature.ProviderError}
+	}
 	c.stale = nil
-	c.heldEvents = slices.DeleteFunc(c.heldEvents, func(event openfeature.Event) bool {
-		return event.EventType == openfeature.ProviderStale
-	})
-	c.eventsMu.Unlock()
-	repository.connection.reset()
-	return repository.newConnection()
+	replacing := c.replacedEnd
+	// If Init has given up waiting for this connection to be made, nothing would say again that the provider is STALE, so what
+	// says so is kept.
+	initialising := c.initsRunning > 0
+	var dropped []openfeature.Event
+	drop := func(event openfeature.Event) bool {
+		ofItsEnd := event.EventType == openfeature.ProviderStale && initialising || event.EventType == openfeature.ProviderError
+		if ofItsEnd {
+			dropped = append(dropped, event)
+		}
+		return ofItsEnd
+	}
+	// what OpenFeature has not read yet goes too. (Every event is sent under eventsMu, so there is room to put the others back.)
+	for range len(c.events) {
+		select {
+		case event := <-c.events:
+			if !drop(event) {
+				c.events <- event
+			}
+		default:
+		}
+	}
+	c.heldEvents = slices.DeleteFunc(c.heldEvents, drop)
+	restore := repository.resetConnectionEvents()
+	c.replacedBy = repository.newConnection()
+
+	return c.replacedBy, func() {
+		c.stopMu.Lock()
+		defer c.stopMu.Unlock()
+		tell, restored := restore()
+		if !restored {
+			return // it reported an end of its own before it failed
+		}
+		go tell() // edgeMu is held, and a listener may call the config
+		c.failed.Store(failed)
+		c.eventsMu.Lock()
+		defer c.eventsMu.Unlock()
+		brought := repository.IsReady() && repository.featuresBroughtBy() == c.replacedBy
+		announced := replacing != nil && c.replacedEnd == nil
+		c.stale, c.replacedEnd = stale, replacedEnd
+		// it may have brought features before it failed, but nothing will bring those up to date
+		c.dropHeldReady()
+		for _, event := range dropped {
+			c.sendAfterInit(event) // (Init may have given up waiting, long ago)
+		}
+		switch {
+		case brought && stale == nil:
+			c.failed.Store(false)
+			c.replacedEnd = nil
+			c.stale = &openfeature.Event{
+				EventType:            openfeature.ProviderStale,
+				ProviderEventDetails: openfeature.ProviderEventDetails{Message: "The connection that brought these features could not be made, so they will not be updated"},
+			}
+			c.sendAfterInit(*c.stale)
+		case announced && replacing.EventType == openfeature.ProviderStale && !slices.ContainsFunc(dropped, isStale):
+			c.sendAfterInit(*replacing)
+		}
+	}
 }
 
 // Validate can be called to check various config options:
@@ -555,6 +795,9 @@ func (c *Config) Validate() error {
 	// ServerAddress shouldn't be empty:
 	if len(c.ServerAddress) == 0 {
 		return errors.NewErrBadConfig("ServerAddress is required")
+	}
+	if safe.EscapedHost(c.ServerAddress) {
+		return errors.NewErrBadConfig("ServerAddress is not a valid URL")
 	}
 
 	if c.EdgeType() != models.EdgeStreaming {
@@ -646,7 +889,8 @@ func (c *Config) reportStopped(from *contextReceiver, reason error, message stri
 	}
 
 	repository := c.repo()
-	// the connection's listeners are told last, without the lock, so they may call the config
+	// The connection's listeners are told last, on a goroutine of their own, so that nothing waits for one to finish: not a lock
+	// the caller holds, nor its request, nor an Init waiting for the connection (the protocol's connection_events.no_locks)
 	tell := func() {}
 	defer func() { tell() }()
 	c.stopMu.Lock()
@@ -677,9 +921,16 @@ func (c *Config) reportStopped(from *contextReceiver, reason error, message stri
 			ProviderEventDetails: openfeature.ProviderEventDetails{Message: message, EventMetadata: metadata},
 		}
 		c.eventsMu.Lock()
-		c.stale = &event
-		c.eventsMu.Unlock()
-		c.emitAfterInit(event)
+		defer c.eventsMu.Unlock()
+		// a connection that replaced a stopped one, and has stopped too before it had features: the provider is STALE still, and
+		// has said so since the last Init (see initStarted), so it doesn't again
+		stillStale := c.replacedEnd != nil && c.replacedEnd.EventType == openfeature.ProviderStale && c.initsRunning == 0
+		c.stale, c.replacedEnd = &event, nil
+		// a READY still held is no longer so
+		c.dropHeldReady()
+		if !stillStale {
+			c.sendAfterInit(event)
+		}
 		return
 	}
 
@@ -688,8 +939,11 @@ func (c *Config) reportStopped(from *contextReceiver, reason error, message stri
 		logger.WithError(reason).WithFields(details).Warn(message + " - no features were received")
 		return
 	}
-	logger.WithError(reason).WithFields(details).Error(message)
 	c.failed.Store(true)
+	logger.WithError(reason).WithFields(details).Error(message)
+	c.eventsMu.Lock()
+	c.replacedEnd = nil
+	c.eventsMu.Unlock()
 	c.emit(openfeature.Event{
 		EventType: openfeature.ProviderError,
 		ProviderEventDetails: openfeature.ProviderEventDetails{
@@ -747,8 +1001,8 @@ func (c *Config) SSEConnectTimeout() time.Duration {
 	return c.sseConnectTimeout
 }
 
-// WithCloseTimeout sets the longest Shutdown waits for interceptors being closed, or for another Shutdown, to
-// finish before carrying on (DefaultCloseTimeout, 5s, by default). Zero or less means the default.
+// WithCloseTimeout sets the longest Shutdown waits for the connection or interceptors being closed, or for another
+// Shutdown, to finish before carrying on, and Streaming, ActiveRest and PassiveRest for the connection they replace (DefaultCloseTimeout, 5s, by default). Zero or less means the default.
 func (c *Config) WithCloseTimeout(value time.Duration) interfaces.FeatureHubConfig {
 	c.closeTimeout = value
 	return c
@@ -817,7 +1071,9 @@ func (c *Config) Headers() map[string]string {
 
 // WithWaitForData sets the longest Init waits for the first features. If they have not arrived by then, Init
 // fails (the provider is in OpenFeature's ERROR state) and the provider emits PROVIDER_READY when they do. Without
-// it, Init waits until its context is done.
+// it, Init waits until its context is done. For a provider that sends the context it is also how long a resolution waits for a
+// changed context's features, from when that context's turn comes: one that has to wait for an earlier context first can
+// take longer (DefaultContextChangeWait if it isn't set).
 func (c *Config) WithWaitForData(value time.Duration) interfaces.FeatureHubConfig {
 	c.WaitForData = &value
 	return c
@@ -860,6 +1116,8 @@ func (c *Config) validateSnapshot() error {
 	switch {
 	case c.Snapshot.URL == "":
 		return errors.NewErrBadConfig("the snapshot URL is required")
+	case safe.EscapedHost(c.Snapshot.URL):
+		return errors.NewErrBadConfig("the snapshot URL is not a valid URL")
 	case c.ServerAddress != "" || c.SDKKey != "" || len(c.additionalSDKKeys) != 0:
 		return errors.NewErrBadConfig("a snapshot URL can't be used with a server address or SDK key")
 	case c.EdgeType() == models.EdgeStreaming:
@@ -985,5 +1243,5 @@ func (c *Config) PollingFeaturesURL() string {
 
 // Timeout returns the polling interval configured via ActiveRest or PassiveRest:
 func (c *Config) Timeout() time.Duration {
-	return c.timeout
+	return time.Duration(c.timeout.Load())
 }

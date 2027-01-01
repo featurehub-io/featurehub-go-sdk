@@ -2,10 +2,12 @@ package snapshot
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +20,13 @@ import (
 
 var _ interfaces.RequestReporter = (*Client)(nil)
 
+// uncancelled is a transport that can't cancel a request, so that its answer still comes:
+type uncancelled struct{}
+
+func (uncancelled) RoundTrip(request *http.Request) (*http.Response, error) {
+	return http.DefaultTransport.RoundTrip(request.WithContext(context.WithoutCancel(request.Context())))
+}
+
 // The protocol's superseded-rejection: a rejection of a context that has since changed is ignored, even if it has
 // changed back to the same one, which is requested again.
 func TestARejectionOfAnOldContextIsIgnored(t *testing.T) {
@@ -26,15 +35,19 @@ func TestARejectionOfAnOldContextIsIgnored(t *testing.T) {
 			server, _ := newServerProvider(t, serverFeatures(1))
 			arrived, release := make(chan struct{}), make(chan struct{})
 			recorder := &recordingServer{status: func(n int) int {
-				if n != 1 {
-					return 0
+				if n == 1 {
+					close(arrived)
 				}
-				close(arrived)
-				<-release
-				return http.StatusForbidden
+				<-release // none is answered until the context has changed for the last time
+				if n == 1 {
+					return http.StatusForbidden
+				}
+				return 0
 			}}
 			ts := recorder.start(t, NewHandler(server))
-			provider := newSnapshotProvider(t, core.SnapshotOptions{URL: ts.URL + "/features", SendContext: true}, false, time.Hour)
+			letGo := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(letGo) // before the server is closed, which waits for its answers
+			provider := newSnapshotProvider(t, core.SnapshotOptions{URL: ts.URL + "/features", SendContext: true, HTTPClient: &http.Client{Transport: uncancelled{}}}, false, time.Hour)
 			provider.WithWaitForData(3 * time.Second)
 			results := make(chan error, 3)
 			go func() { results <- provider.init(t, "ling", map[string]any{"country": "nz"}) }()
@@ -47,14 +60,14 @@ func TestARejectionOfAnOldContextIsIgnored(t *testing.T) {
 				}, time.Second, time.Millisecond)
 				time.Sleep(20 * time.Millisecond) // for the client to have been told
 			}
-			close(release)
+			letGo()
 			for range len(countries) + 1 {
 				assert.NoError(t, <-results)
 			}
 			assert.False(t, provider.edge().Stopped())
 			seen := recorder.seen()
-			require.Len(t, seen, 2)
-			assert.Contains(t, seen[1].url, "country="+countries[len(countries)-1])
+			require.Len(t, seen, 1+len(countries))
+			assert.Contains(t, seen[len(seen)-1].url, "country="+countries[len(countries)-1])
 		})
 	}
 }

@@ -99,6 +99,9 @@ log line, error or event has an SDK key in it, nor the query, user or password o
 went wrong, but not where. The one exception is a mistyped URL with no host name, `http://user:12345/path`: a password that
 is only digits can't be told from a port there, and ports are logged.
 
+The SDK can log while it holds a lock, so a `logrus` hook or writer of your own must not use the SDK, nor wait for another
+goroutine that does: it could wait for ever.
+
 This doesn't cover what your own code, or Go's, writes. An `http.Client` you give the SDK (for snapshots or updates), and
 whatever you replace `http.DefaultTransport` with, see each request's whole URL, with the SDK key in it, and its headers,
 with the evaluation context. What they log, and what a stack trace or an error reporter can reach through them, is your
@@ -146,6 +149,7 @@ arrived by then, it fails (the provider is in OpenFeature's `ERROR` state), but 
 `PROVIDER_READY` when they do: a server that is down when your application starts needs nothing from you. Without
 `WithWaitForData`, `SetProviderAndWait` waits for as long as the server is down. `SetProvider` (without waiting)
 initialises the provider in the background. A provider that has been shut down cannot be used again: create a new one.
+With a polling interval of 0 a failed first request is not retried: register the provider again (or call `Init`) to ask again. That works for a running provider too, if its connection was replaced and the new one has brought no features yet; with a server-evaluated key it asks for the user's current context.
 
 Calling `Streaming()`, `ActiveRest()` or `PassiveRest()` on a provider that is already connected closes its connection. Only
 `Init` makes the new one, so call it (or register the provider again); reading a flag doesn't. Until then reads are answered
@@ -308,8 +312,14 @@ once the user is known.
 That user's own attributes may change (their plan, say). The first read with the changed context fetches its features
 and waits for them, for up to `WithWaitForData` (10 seconds if it isn't set). If they haven't arrived by then, the read
 gets its default value with `PROVIDER_NOT_READY`, and the next one waits again. (With a polling interval of 0, a failed
-request is not made again, so reads don't wait for it.) Reads take turns meanwhile, and none is
-answered with the features of a context other than its own. Once FeatureHub has stopped the provider for good (see
+request is not made again, so reads don't wait for it.) None is answered with the features of a context other than its own.
+
+If the user's attributes change again meanwhile, each change takes its turn: it has one request, and a full
+`WithWaitForData` for its features, which all reads with those attributes share. So a read that has to wait for an earlier
+change first can take longer than `WithWaitForData`; give the read a Go context with a deadline to limit it. `Init` never
+takes longer than `WithWaitForData` in all.
+
+Once FeatureHub has stopped the provider for good (see
 below), only the context of the features it holds is answered; any other is `PROVIDER_NOT_READY`.
 
 ### Events
@@ -318,10 +328,11 @@ The provider emits OpenFeature events, which you can handle with `openfeature.Ad
 
 | Event | When |
 |---|---|
-| `PROVIDER_READY` | the first features have arrived (emitted by OpenFeature when `Init` succeeds, or by the provider if they arrive after `Init` gave up waiting) |
+| `PROVIDER_READY` | the first features have arrived (emitted by OpenFeature when `Init` succeeds, or by the provider if they arrive after `Init` gave up waiting), or those of a new connection made in place of one that had stopped for good |
 | `PROVIDER_CONFIGURATION_CHANGED` | features have changed; `FlagChanges` has their keys (new, deleted, renamed - both keys - or with another version, value, lock, strategy or type). The values another evaluation context gets from the server are not a change |
 | `PROVIDER_STALE` | the server asked the provider to stop (an `edge.stale` config event when streaming, a `236` status when polling), or the connection stopped for good after the first features arrived (see below): the features already received are still served, but will not be updated |
 | `PROVIDER_ERROR` (code `PROVIDER_FATAL`) | FeatureHub rejected the provider before it got any features (see below); the provider is in OpenFeature's `FATAL` state |
+| `PROVIDER_ERROR` (code `GENERAL`) | the connection of such a provider has been replaced by a new one, which has no features yet; the provider is in OpenFeature's `ERROR` state until they arrive (`PROVIDER_READY`) or FeatureHub rejects that one too |
 
 ```go
 	onChange := func(details openfeature.EventDetails) {
@@ -329,6 +340,9 @@ The provider emits OpenFeature events, which you can handle with `openfeature.Ad
 	}
 	openfeature.AddHandler(openfeature.ProviderConfigChange, &onChange)
 ```
+
+A stale provider has features to use. So code that waits for the first features should go on when the provider is stale
+(`PROVIDER_STALE`, or `client.State()` is `openfeature.StaleState`) as well as when it is ready.
 
 ### Stopping for good
 

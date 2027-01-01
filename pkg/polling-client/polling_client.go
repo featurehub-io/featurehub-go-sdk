@@ -110,9 +110,25 @@ func (c *FeatureHubPollingClient) Connect() {
 		seen = c.finishedPolls()
 	}
 	c.connected = true
+	if seen == c.finishedPolls() {
+		c.claimInterval() // (otherwise no request is made, so the features get no fresher)
+	}
 	c.mu.Unlock()
 
 	c.pollAfter(seen, nil, nil)
+}
+
+// claimInterval takes the interval for a poll about to be made, with passive polling: a read as it finishes, but before
+// scheduleNextPoll has set the expiry again, would otherwise make another. With an interval of 0 there is no other poll.
+// mu must be held:
+func (c *FeatureHubPollingClient) claimInterval() {
+	switch {
+	case c.active:
+	case c.once:
+		c.whenPollingCacheExpires = neverExpires
+	default:
+		c.whenPollingCacheExpires = time.Now().Add(c.polling.Frequency())
+	}
 }
 
 // Poll triggers an immediate poll, respecting active/passive semantics (and an interval of 0, which polls once):
@@ -145,7 +161,7 @@ func (c *FeatureHubPollingClient) Poll() error {
 			c.mu.Unlock()
 			return nil
 		}
-		c.whenPollingCacheExpires = time.Now().Add(c.polling.Frequency())
+		c.claimInterval()
 	}
 	seen := c.finishedPolls()
 
@@ -178,6 +194,9 @@ func (c *FeatureHubPollingClient) ContextChange(header string) {
 	}
 	c.mu.Lock()
 	wanted := c.startable && !c.contextLoaded
+	if wanted {
+		c.claimInterval()
+	}
 	c.mu.Unlock()
 	if wanted {
 		go c.pollAfter(seen, nil, nil)

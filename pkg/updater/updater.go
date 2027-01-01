@@ -202,6 +202,9 @@ func New(host, apiKey string, options ...Option) (*FeatureUpdater, error) {
 	if host == "" {
 		return nil, errors.New("the FeatureHub Edge URL is required")
 	}
+	if safe.EscapedHost(host) {
+		return nil, errors.New("the FeatureHub Edge URL is not a valid URL")
+	}
 	if apiKey == "" {
 		return nil, errors.New("the API key is required")
 	}

@@ -143,7 +143,8 @@ func TestAPlanChangedWithNoConnectionWhoseRequestFails(t *testing.T) {
 
 // ... and if the user has not changed, the features held go on being served, whatever the answer to the new connection was:
 func TestAFailedReconnectionLeavesTheFeaturesServed(t *testing.T) {
-	for _, status := range []int{http.StatusServiceUnavailable, http.StatusForbidden} {
+	const notAsked = 0 // the new connection's settings are not valid
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusForbidden, notAsked} {
 		for _, key := range []string{"default/env/key", "default/env/key*client"} {
 			t.Run(fmt.Sprint(status, " ", key), func(t *testing.T) {
 				var down atomic.Bool
@@ -165,8 +166,18 @@ func TestAFailedReconnectionLeavesTheFeaturesServed(t *testing.T) {
 				before := server.total()
 
 				down.Store(true)
+				requests := 1
 				config.PassiveRest(time.Hour)
-				t.Log("initialised again:", openfeature.SetNamedProviderWithContextAndWait(t.Context(), domain+" again", config))
+				if status == notAsked {
+					requests = 0
+					config.PassiveRest(-time.Hour)
+				}
+				err = openfeature.SetNamedProviderWithContextAndWait(t.Context(), domain+" again", config)
+				if status != http.StatusServiceUnavailable {
+					var refused *openfeature.ProviderInitError
+					require.ErrorAs(t, err, &refused)
+					assert.Equal(t, openfeature.GeneralCode, refused.ErrorCode)
+				}
 				for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end) && !t.Failed(); time.Sleep(5 * time.Millisecond) {
 					for _, name := range []string{domain, domain + " again"} {
 						client = openfeature.NewClient(name)
@@ -175,7 +186,7 @@ func TestAFailedReconnectionLeavesTheFeaturesServed(t *testing.T) {
 						assert.Equal(t, held, value, name)
 					}
 				}
-				assert.Equal(t, before+1, server.total())
+				assert.Equal(t, before+requests, server.total())
 			})
 		}
 	}
@@ -217,7 +228,7 @@ func TestAHostThatIsNotAURLIsNotRepeated(t *testing.T) {
 	for _, host := range []string{"http://kwong:hunter2@bad host", "http://[::1?token=hunter2", "http://isaan/%zz?token=hunter2", "kwong:hunter2@isaan", "http://isaan:hunter2",
 		"isaan.example/?token=hunter2", "kwong:hunter2@isaan.example:8085/features?token=hunter2", "http://kwong:hunter2/features",
 		"kwong:hunter2/path", "kwong:hunter2", "http://127.0.0.1:1/hunter2@isaan.example", "http:/kwong:hunter2@isaan.example", "http:kwong:hunter2@isaan.example",
-		"kwong://hunter2/path", "//hunter2/path", "http://127.0.0.1:1/hunter2?word@isaan.example", "http://127.0.0.1:1/hunter2#word@isaan.example",
+		"kwong://hunter2/path", "//hunter2/path", "http://hunter2%40isaan.example/", "http://hunter2%C3%A9:1/", "http://hunter2%2Fx/", "hunter2%C3%A9/", "hunter2%2Fx/", "hunter2%40isaan.example/", "http://Hunter2%C3%A9/", "http://127.0.0.1:1/hunter2?word@isaan.example", "http://127.0.0.1:1/hunter2#word@isaan.example",
 		"http://127.0.0.1:1/hunter2%40isaan.example", "http://127.0.0.1:1/hunter2?word%40isaan.example", "http://127.0.0.1:1/hunter2#word%40isaan.example"} {
 		for name, newConfig := range map[string]func() *core.Config{
 			"streaming":       func() *core.Config { return New(host, "default/env/hunter2*key") },
@@ -239,12 +250,12 @@ func TestAHostThatIsNotAURLIsNotRepeated(t *testing.T) {
 				config.Shutdown()
 				require.Error(t, err)
 				for len(config.EventChannel()) > 0 {
-					assert.NotContains(t, fmt.Sprintf("%+v", <-config.EventChannel()), "hunter2")
+					assert.NotContains(t, strings.ToLower(fmt.Sprintf("%+v", <-config.EventChannel())), "hunter2")
 				}
 				var out strings.Builder
 				everythingIn(reflect.ValueOf(err), map[uintptr]bool{}, &out)
-				assert.NotContains(t, out.String()+fmt.Sprintf("%+v %#v", err, err), "hunter2")
-				assert.NotContains(t, log.String(), "hunter2")
+				assert.NotContains(t, strings.ToLower(out.String()+fmt.Sprintf("%+v %#v", err, err)), "hunter2")
+				assert.NotContains(t, strings.ToLower(log.String()), "hunter2")
 			})
 		}
 		t.Run("updater "+host, func(t *testing.T) {
@@ -255,7 +266,7 @@ func TestAHostThatIsNotAURLIsNotRepeated(t *testing.T) {
 			require.Error(t, err)
 			var out strings.Builder
 			everythingIn(reflect.ValueOf(err), map[uintptr]bool{}, &out)
-			assert.NotContains(t, out.String()+fmt.Sprintf("%+v %#v", err, err), "hunter2")
+			assert.NotContains(t, strings.ToLower(out.String()+fmt.Sprintf("%+v %#v", err, err)), "hunter2")
 		})
 	}
 }

@@ -34,6 +34,7 @@ type ClientFeatureHubRepository struct {
 
 	// guarded by featuresMutex:
 	connections int     // counts edge clients, so what a replaced one brings late is ignored (see connectionRepository)
+	broughtBy   int     // the connection the last full set of features came from (0 if it is not known)
 	received    bool    // a full set has been received, even an empty one
 	active      *string // the active context (its x-featurehub header), for a source that is sent it (nil if it isn't)
 	changes     int     // counts changes of the active context, so one back to an earlier context is seen as a change (see contextReceiver)
@@ -54,8 +55,9 @@ type featureSet struct {
 type repositoryListener struct {
 	ready   func()
 	changed func(keys []string)
-	// contextFeatures (if set) is told when a full set of features has been published
-	contextFeatures func()
+	// contextFeatures (if set) is told when a full set of features has been published, and by which edge client's connection
+	// (see newConnection; 0 if it isn't known)
+	contextFeatures func(connection int)
 }
 
 func NewClientFeatureHubRepository(logger *logrus.Logger) *ClientFeatureHubRepository {
@@ -109,6 +111,15 @@ func (r *ClientFeatureHubRepository) setFor(header string) *featureSet {
 	return nil
 }
 
+// readyFor is setFor once the repository is ready, and nil before then. (Readiness is checked first, as the set could otherwise
+// be the empty one from just before the first features arrived.)
+func (r *ClientFeatureHubRepository) readyFor(header string) *featureSet {
+	if !r.IsReady() {
+		return nil
+	}
+	return r.setFor(header)
+}
+
 // sha is the SHA of the current features:
 func (r *ClientFeatureHubRepository) sha() string {
 	return r.features.Load().sha
@@ -152,7 +163,6 @@ func (r *ClientFeatureHubRepository) updated(keys []string, fullSet bool) {
 		return // only a full set makes the repository ready, and nothing has read what it is to change
 	}
 	if r.hasData.CompareAndSwap(false, true) {
-		r.logger.Trace("Repository is ready")
 		if listener != nil && listener.ready != nil {
 			listener.ready()
 		}
@@ -170,7 +180,7 @@ func (r *ClientFeatureHubRepository) AddValueInterceptor(valueInterceptor interf
 	if r.interceptorsDone != nil {
 		r.interceptorsMu.Unlock()
 		if valueInterceptor.Close != nil {
-			valueInterceptor.Close()
+			closeSafely(r.logger, "a value interceptor", valueInterceptor.Close)
 		}
 		return
 	}
@@ -210,7 +220,7 @@ func (r *ClientFeatureHubRepository) closeWithin(timeout time.Duration) {
 			defer close(done)
 			for _, interceptor := range interceptors {
 				if interceptor.Close != nil {
-					interceptor.Close()
+					closeSafely(r.logger, "a value interceptor", interceptor.Close)
 				}
 			}
 		}()
@@ -488,12 +498,22 @@ func (r *ClientFeatureHubRepository) processFeatures(context string, forContext 
 	}
 	r.publishFor(context, forContext, newFeatures)
 	r.received, r.awaiting = true, false
+	connection := 0
+	if from != nil {
+		connection = from.connection
+	}
+	r.broughtBy = connection
 	r.featuresMutex.Unlock()
 
-	r.logger.Debugf("Received %d features from server", len(features))
+	first := !r.hasData.Load()
 	r.updated(changed, true)
 	if listener := r.listener.Load(); listener != nil && listener.contextFeatures != nil {
-		listener.contextFeatures()
+		listener.contextFeatures(connection)
+	}
+	// (last, so that a slow logger holds up nothing that waits for the features)
+	r.logger.Debugf("Received %d features from server", len(features))
+	if first {
+		r.logger.Trace("Repository is ready")
 	}
 	return true
 }

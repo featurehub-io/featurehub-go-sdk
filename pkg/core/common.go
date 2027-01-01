@@ -12,6 +12,9 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+// EdgeProviderFunc makes the provider's connection, when Init is called. The provider can't go on without it, and holds a lock
+// until it returns: it must not use the config (but for its settings and ReportStopped), nor wait for another goroutine that does
+// (one that reads a flag, say), as that one may be waiting for the connection.
 type EdgeProviderFunc func(config *Config, internalRepository interfaces.InternalRepository) (interfaces.EdgeClient, error)
 
 // The environment variables the SDK reads its configuration from (the protocol's

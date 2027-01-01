@@ -119,7 +119,25 @@ func URL(raw string) string {
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return "(an invalid URL)"
 	}
+	if EscapedHost(raw) {
+		return "(an invalid URL)"
+	}
 	return parsed.Scheme + "://" + parsed.Host
+}
+
+// EscapedHost reports whether a URL's host name has a % in it. None does, so it is more likely a password, and Go would
+// decode it and look it up: such a URL is refused (the protocol's featurehub_edge.request_url.host_name_escapes). It is found
+// after any number and mix of slashes, as many HTTP clients would. An IPv6 address can have one, before its zone.
+func EscapedHost(raw string) bool {
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		raw = raw[:i]
+	}
+	if i := strings.IndexAny(raw, `/\`); i > 0 && raw[i-1] == ':' {
+		raw = raw[i:] // after the scheme
+	}
+	host, _, _ := strings.Cut(strings.TrimLeft(raw, `/\`), "/")
+	host = host[strings.LastIndex(host, "@")+1:]
+	return strings.Contains(host, "%") && !strings.HasPrefix(host, "[")
 }
 
 // Key is a feature's key, if it could be one: a damaged answer can have a URL there.

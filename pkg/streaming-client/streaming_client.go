@@ -63,7 +63,7 @@ func (t headerTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, er
 			resp.Body.Close()
 		}
 		cancel()
-		message := fmt.Sprintf("no response from %s within %s", req.URL.Host, t.timeout)
+		message := fmt.Sprintf("no response from %s within %s", safe.URL(req.URL.String()), t.timeout)
 		if err != nil && !goerrors.Is(err, context.Canceled) {
 			// keep the transport's own error (e.g. a DNS failure) if it is not just the cancellation
 			own := safe.Error(err)
@@ -129,7 +129,7 @@ func (t eventStreamTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	contentType := resp.Header.Get("Content-Type")
 	if mediaType, _, parseErr := mime.ParseMediaType(contentType); contentType != "" && (parseErr != nil || mediaType != "text/event-stream") {
 		resp.Body.Close()
-		return nil, safe.New(req.URL.Host + " answered with something that is not an event stream (by its Content-Type)")
+		return nil, safe.New(safe.URL(req.URL.String()) + " answered with something that is not an event stream (by its Content-Type)")
 	}
 	if t.tracker != nil {
 		t.tracker.streamOpened()
