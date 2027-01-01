@@ -486,14 +486,27 @@ func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, int, e
 			return nil, 0, errors.ErrAnotherUser
 		}
 		c.initialised = true
-		if sent.header == "" {
+		overtaken := sent.call != 0 && sent.call < c.context.activeCall
+		if overtaken {
+			// The user's context has been changed since this Init was called (it may even have given up waiting, before it got
+			// here): the newer one stays, and an edge client there is has been told of it (requests.changed_by_a_listener)
+			if c.client != nil && !c.client.Stopped() {
+				return nil, 0, nil
+			}
+			sent = &sentContext{header: c.context.activeHeader(), attributes: c.ContextAttributes()}
+		} else if sent.header == "" {
 			// one with nothing in it doesn't replace an anonymous user's (when the connection has been replaced, say)
 			sent = &sentContext{header: c.context.activeHeader(), attributes: c.ContextAttributes()}
 		}
 		active := c.context.active.Load()
 		sameContext = active != nil && *active == sent.header
 		c.setActiveContext(sent)
-		c.context.asked.Store(false)
+		if !overtaken {
+			c.context.asked.Store(false)
+		}
+		if sent.call != 0 {
+			c.context.activeCall, c.context.initCall = sent.call, sent.call
+		}
 	}
 
 	// An existing edge client is already connected, so it is not connected again. One that has stopped for good
@@ -506,10 +519,8 @@ func (c *Config) edgeClientFor(sent *sentContext) (interfaces.EdgeClient, int, e
 		if sent != nil && !(sameContext && c.answered(sent.header)) {
 			c.client.ContextChange(sent.header)
 		}
-		// With an interval of 0 nothing else asks again after a failed request, whoever evaluates the features (the protocol's
-		// interval.zero_polls_once)
-		if sent == nil && c.onlyRequestFailed(c.client) != nil {
-			c.client.ContextChange("")
+		if sent == nil {
+			c.askAgain()
 		}
 		return nil, 0, nil
 	}
@@ -596,7 +607,22 @@ func (c *Config) isRunning(ctx context.Context, start time.Time) bool {
 		return true
 	}
 	defer c.edgeMu.Unlock()
+	if c.client != nil && c.ClientEvaluated() {
+		c.askAgain()
+	}
 	return c.client != nil
+}
+
+// askAgain asks once more for the features of a source that isn't sent the context, if its connection's only request has failed:
+// with an interval of 0 nothing else does (the protocol's context_changed.initialised_again). edgeMu must be held.
+func (c *Config) askAgain() {
+	repository := c.repo()
+	if repository == nil || c.client.Stopped() || repository.isConnection(repository.featuresBroughtBy()) {
+		return // stopped for good, or it has brought its features, whatever it reported after them
+	}
+	if c.onlyRequestFailed(c.client) != nil {
+		c.client.ContextChange("")
+	}
 }
 
 // newConnection forgets how an earlier edge client stopped (it was rejected, or the environment was stale), as a new one

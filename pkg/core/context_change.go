@@ -23,6 +23,10 @@ type singleContext struct {
 	active atomic.Pointer[string] // the x-featurehub header of the active context (nil: none yet)
 	asked  atomic.Bool            // a resolution made it the active one, rather than an Init
 
+	calls      atomic.Int64 // numbers the calls that give a context (sentContext.call)
+	activeCall int64        // the latest call to have made its context the active one (guarded by edgeMu)
+	initCall   int64        // the latest Init to have done so (guarded by edgeMu)
+
 	mu     sync.Mutex    // guards turn and signal
 	turn   chan struct{} // holds a token while a resolution changes the context or waits for its features
 	signal chan struct{} // closed (and replaced) when a context's features arrive
@@ -64,6 +68,7 @@ type sentContext struct {
 	header     string              // its x-featurehub header
 	attributes map[string][]string // its attributes (models.Context.WireAttributes)
 	user       string              // its user key, "" for an anonymous user
+	call       int64               // which call gave it, in the order they were made: an older one doesn't replace a newer one's
 }
 
 func newSentContext(fhContext *models.Context) *sentContext {
@@ -154,6 +159,7 @@ func (c *Config) awaitContext(ctx context.Context, repository *ClientFeatureHubR
 		return set, nil
 	}
 
+	sent.call = c.context.calls.Add(1)
 	timer := time.NewTimer(c.contextWait())
 	defer timer.Stop()
 	turn, _ := c.context.channels()
@@ -216,11 +222,16 @@ func (c *Config) awaitContext(ctx context.Context, repository *ClientFeatureHubR
 }
 
 // changeContext makes a resolution's context the active one, if it isn't already, and asks the edge client for its
-// features unless it has stopped. It returns the client (nil if there is none), and whether it has stopped. edgeMu must be
+// features unless it has stopped. An Init called since the resolution was has a newer context, which stays (the protocol's
+// requests.changed_by_a_listener); resolutions take turns, so they need no such check among themselves. It returns the client (nil if there is none), and whether it has stopped. edgeMu must be
 // held, and is released.
 func (c *Config) changeContext(sent *sentContext) (interfaces.EdgeClient, bool) {
 	defer c.edgeMu.Unlock()
 	stopped := c.client == nil || c.client.Stopped()
+	if c.context.initCall > sent.call {
+		return c.client, stopped
+	}
+	c.context.activeCall = max(c.context.activeCall, sent.call)
 	if c.context.activeHeader() == sent.header {
 		return c.client, stopped
 	}

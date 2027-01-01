@@ -57,7 +57,8 @@ func (c *Config) Init(evaluationContext openfeature.EvaluationContext) error {
 // error, and the provider goes on serving its user. One with no user key doesn't say who the user is: the first
 // evaluation does. Once the user is known, it is refused as another user's is when Init is called again after it failed.
 //
-// While a provider is running, whatever its key, Init succeeds, changes nothing and requests nothing: the first evaluation with the
+// While a provider is running, whatever its key, Init succeeds, changes nothing and requests nothing (except that with a
+// client-evaluated key and an interval of 0 it asks once more if the connection's only request failed): the first evaluation with the
 // user's changed attributes asks for their features. A provider is running once it has been initialised and has features,
 // until it is shut down, even if its updates have stopped for good. If Streaming, ActiveRest or PassiveRest closed its
 // connection, only Init makes a new one (evaluations don't), with the user's context if it sends one, and waits for the features as at
@@ -88,6 +89,7 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 			}
 		}
 		sent = newSentContext(fhContext)
+		sent.call = c.context.calls.Add(1)
 	}
 	// a provider that is running (and now registered for another domain, say) carries on as it is, with no request: the
 	// next evaluation with the user's changed attributes makes it (the protocol's one_user_enforced.already_running)
@@ -109,14 +111,15 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 			return err
 		}
 	}
-	c.running.Store(true)
-	return c.leftWithNoConnection(ctx, start)
+	wasRunning := c.running.Swap(true)
+	return c.leftWithNoConnection(ctx, start, wasRunning)
 }
 
 // leftWithNoConnection is the error of an Init whose connection was closed as it was made, with none made since: the provider has
 // features, but nothing will update them until another Init makes a connection. That one's features make it READY. (If another
-// Init is making it, this one waits no longer than it may, and leaves the result to that.)
-func (c *Config) leftWithNoConnection(ctx context.Context, start time.Time) error {
+// Init is still making it when this one's time runs out, that is an error too, as it may yet fail. Not for
+// a provider that was running already, which carries on with its features: what makes the connection says if it can't be made.)
+func (c *Config) leftWithNoConnection(ctx context.Context, start time.Time, wasRunning bool) error {
 	var deadline <-chan time.Time
 	if c.WaitForData != nil {
 		timer := time.NewTimer(*c.WaitForData - time.Since(start))
@@ -124,7 +127,19 @@ func (c *Config) leftWithNoConnection(ctx context.Context, start time.Time) erro
 		deadline = timer.C
 	}
 	if !c.lockEdge(ctx.Done(), deadline) {
-		return nil
+		if wasRunning {
+			return nil
+		}
+		c.readyMu.Lock()
+		defer c.readyMu.Unlock()
+		if repository := c.repo(); repository != nil && repository.isConnection(repository.featuresBroughtBy()) {
+			return nil // the new connection has brought its features already
+		}
+		c.announceContext = true
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return c.notReadyInTime()
 	}
 	defer c.edgeMu.Unlock()
 	switch {

@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/core"
+	"github.com/featurehub-io/featurehub-go-sdk/v2/pkg/models"
 	"github.com/open-feature/go-sdk/openfeature"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -79,5 +81,60 @@ func TestAPlanChangedOnceThePassiveIntervalHasPassed(t *testing.T) {
 				config.Shutdown()
 			}
 		})
+	}
+}
+
+// ... and so it does for a provider that is running, but whose own connection has had no answer: its features came from a repository of
+// the application's, or from a connection that has since been replaced (the protocol's context_changed.initialised_again).
+func TestInitOfARunningProviderAsksAgainIfNoRequestHasSucceeded(t *testing.T) {
+	var requests, status atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if code := int(status.Load()); code != http.StatusOK {
+			w.WriteHeader(code)
+			return
+		}
+		features := `[{"id":"1","key":"dessert","version":2,"type":"STRING","value":"mango"}]`
+		if strings.HasPrefix(r.URL.Path, "/features") {
+			features = `[{"id":"isaan","features":` + features + `}]`
+		}
+		_, _ = w.Write([]byte(features))
+	}))
+	t.Cleanup(server.Close)
+	for name, newConfig := range map[string]func() *core.Config{
+		"active":  func() *core.Config { return New(server.URL, "default/isaan/key*client").ActiveRest(0) },
+		"passive": func() *core.Config { return New(server.URL, "default/isaan/key*client").PassiveRest(0) },
+		"snapshot": func() *core.Config {
+			return NewSnapshot(core.SnapshotOptions{URL: server.URL + "/snapshot"}).ActiveRest(0)
+		},
+	} {
+		for _, replaced := range []bool{false, true} {
+			t.Run(name, func(t *testing.T) {
+				config := newConfig()
+				t.Cleanup(config.Shutdown)
+				if replaced {
+					status.Store(http.StatusOK)
+					require.NoError(t, config.Init(openfeature.EvaluationContext{}))
+					reconnect(config)
+				} else {
+					repository := core.NewClientFeatureHubRepository(logrus.New())
+					repository.ProcessFeatures([]*models.FeatureState{{ID: "1", Key: "dessert", Version: 1, Type: models.TypeString, Value: "sticky rice"}})
+					require.NoError(t, config.SetRepository(repository))
+				}
+				status.Store(http.StatusServiceUnavailable)
+				requests.Store(0)
+				require.NoError(t, config.Init(openfeature.EvaluationContext{}), "it has features")
+				time.Sleep(50 * time.Millisecond)
+				require.EqualValues(t, 1, requests.Load())
+				status.Store(http.StatusOK)
+				require.NoError(t, config.Init(openfeature.EvaluationContext{}))
+				require.Eventually(t, func() bool {
+					return config.StringEvaluation(t.Context(), "dessert", "none", nil).Value == "mango" && requests.Load() == 2
+				}, time.Second, time.Millisecond)
+				require.NoError(t, config.Init(openfeature.EvaluationContext{}))
+				time.Sleep(30 * time.Millisecond)
+				assert.EqualValues(t, 2, requests.Load())
+			})
+		}
 	}
 }

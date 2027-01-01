@@ -148,6 +148,68 @@ func TestAnInitLeftWithNoConnectionFails(t *testing.T) {
 	}
 }
 
+// ... and so it is if another Init is still making the next connection when this one's time runs out, as that may fail. If it is made,
+// its features make the provider READY; if it had already brought them, this Init has what it waited for.
+func TestAnInitWhoseReplacementIsStillBeingMadeFails(t *testing.T) {
+	for _, next := range []string{"fails", "is made", "has brought its features"} {
+		t.Run(next, func(t *testing.T) {
+			var older *slowSource
+			making, finish := make(chan struct{}), make(chan struct{})
+			config := NewConfig("http://isaan.example", clientEvaluatedKey, func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
+				if older == nil {
+					older = newSlowSource(repository, false)
+					repository.ProcessFeatures([]*models.FeatureState{pastry(1, "value")})
+					return older, nil
+				}
+				if next == "has brought its features" {
+					repository.ProcessFeatures([]*models.FeatureState{pastry(2, "new value")})
+				}
+				close(making)
+				<-finish
+				if next == "fails" {
+					return nil, errors.NewErrBadConfig("it can't be made")
+				}
+				repository.ProcessFeatures([]*models.FeatureState{pastry(2, "new value")})
+				return &planSource{repository: repository}, nil
+			}).ActiveRest(time.Hour)
+			t.Cleanup(config.Shutdown)
+			config.WithWaitForData(300 * time.Millisecond)
+			first, second := make(chan error, 1), make(chan error, 1)
+			go func() { first <- config.Init(openfeature.EvaluationContext{}) }()
+			require.Eventually(t, func() bool { return config.currentEdgeClient() != nil }, time.Second, time.Millisecond)
+			<-older.connecting
+			config.ActiveRest(2 * time.Hour)
+			go func() { second <- config.Init(openfeature.EvaluationContext{}) }()
+			<-making
+			close(older.finish)
+
+			err := <-first
+			if next == "has brought its features" {
+				assert.NoError(t, err)
+			} else {
+				var initError *openfeature.ProviderInitError
+				if assert.ErrorAs(t, err, &initError) {
+					assert.Equal(t, openfeature.GeneralCode, initError.ErrorCode)
+				}
+			}
+			<-second
+			time.Sleep(2 * afterInitDelay)
+			drainEvents(config)
+			close(finish)
+			if next == "is made" {
+				require.Eventually(t, func() bool {
+					for _, event := range drainEvents(config) {
+						if event.EventType == openfeature.ProviderReady {
+							return true
+						}
+					}
+					return false
+				}, time.Second, 5*time.Millisecond)
+			}
+		})
+	}
+}
+
 // Shutdown waits no longer than its limit for an application's edge provider that is still making a connection. That connection is
 // closed once it has been made.
 func TestShutdownWhileAConnectionIsStillBeingMade(t *testing.T) {
