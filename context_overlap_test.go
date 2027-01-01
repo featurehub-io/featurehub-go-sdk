@@ -231,8 +231,9 @@ func TestAnInitWhoseContextIsReplacedFinishes(t *testing.T) {
 	})
 }
 
-// Several contexts asked for in quick succession while a request is in flight share one, for the last of them:
-func TestContextChangesInQuickSuccessionShareARequest(t *testing.T) {
+// Several contexts asked for in quick succession while a request is in flight: each change cancels the request before it (the
+// protocol's in_flight), so some between may be asked for, but none twice, and the last one's features are the ones read.
+func TestContextChangesInQuickSuccession(t *testing.T) {
 	forContextModes(t, func(t *testing.T, newConfig func(url string) *core.Config) {
 		release := make(chan struct{})
 		server := newPlanServer(t, func(plan string) int {
@@ -252,10 +253,11 @@ func TestContextChangesInQuickSuccessionShareARequest(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		close(release)
 		inits.Wait()
-		total := 0
-		for _, count := range server.counts() {
-			total += count
+		last := config.ContextAttributes()["plan"][0]
+		assert.Equal(t, dessertOf(last), dessert(config, t, last).Value)
+		assert.Equal(t, 1, server.counts()[last])
+		for plan, count := range server.counts() {
+			assert.Equal(t, 1, count, plan)
 		}
-		assert.Equal(t, 2, total, "free's, and the last one's: %v", server.counts())
 	})
 }

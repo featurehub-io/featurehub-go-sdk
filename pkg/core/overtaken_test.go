@@ -109,15 +109,19 @@ func TestAReadDoesNotBringBackAnOlderPlanThanInits(t *testing.T) {
 	config.WithWaitForData(300 * time.Millisecond)
 	require.Error(t, config.Init(freeContext()))
 
-	turn, _ := config.context.channels()
-	turn <- struct{}{}
+	config.edgeMu.Lock()
 	read := make(chan string, 1)
 	before := config.context.calls.Load()
 	go func() { read <- readPastry(config, "paid").Value }()
 	require.Eventually(t, func() bool { return config.context.calls.Load() > before }, time.Second, time.Millisecond)
-	go func() { _ = config.Init(planContext("gold")) }()
-	require.Eventually(t, func() bool { return config.context.activeHeader() == goldHeader }, time.Second, time.Millisecond)
-	<-turn
+	gold, err := mapEvaluationContext("ling", map[string]any{"plan": "gold"})
+	require.NoError(t, err)
+	sent := newSentContext(gold) // as Init does, which gets edgeMu before the read does
+	sent.call = config.context.calls.Add(1)
+	config.setActiveContext(sent)
+	source.ContextChange(sent.header)
+	config.context.activeCall, config.context.initCall = sent.call, sent.call
+	config.edgeMu.Unlock()
 	assert.Equal(t, "none", <-read)
 	assert.Equal(t, goldHeader, config.context.activeHeader())
 	source.mu.Lock()
@@ -148,5 +152,24 @@ func TestAConnectionThatBroughtFeaturesAndThenFailedHasAnswered(t *testing.T) {
 			want = 0
 		}
 		assert.Equal(t, want, source.requests())
+	}
+}
+
+// Told that paid's features have changed the provider's, the application starts a read for gold at once: paid's read has paid's value,
+// never gold's, and gold's has gold's (the protocol's asynchronous_resolution.overtaken).
+func TestAReadForGoldStartedAsPaidsFeaturesArrive(t *testing.T) {
+	for range 20 {
+		config, source := newPlanProvider(t)
+		paid, gold := make(chan string, 1), make(chan string, 1)
+		asked := source.requests()
+		go func() { paid <- readPastry(config, "paid").Value }()
+		require.Eventually(t, func() bool { return source.requests() == asked+1 }, time.Second, time.Millisecond)
+		drainEvents(config)
+		interfaces.ProcessFeaturesFor(source.repository, paidHeader, []*models.FeatureState{pastry(100, "paid value")})
+		go func() { gold <- readPastry(config, "gold").Value }()
+		require.Eventually(t, func() bool { return source.requests() == asked+2 }, time.Second, time.Millisecond)
+		interfaces.ProcessFeaturesFor(source.repository, goldHeader, []*models.FeatureState{pastry(1, "gold value")})
+		assert.Equal(t, "paid value", <-paid)
+		assert.Equal(t, "gold value", <-gold)
 	}
 }

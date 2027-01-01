@@ -27,9 +27,24 @@ type singleContext struct {
 	activeCall int64        // the latest call to have made its context the active one (guarded by edgeMu)
 	initCall   int64        // the latest Init to have done so (guarded by edgeMu)
 
-	mu     sync.Mutex    // guards turn and signal
-	turn   chan struct{} // holds a token while a resolution changes the context or waits for its features
-	signal chan struct{} // closed (and replaced) when a context's features arrive
+	mu     sync.Mutex     // guards waits and signal
+	waits  []*contextWait // the contexts resolutions are waiting for, in turn: the first is the one being waited for
+	signal chan struct{}  // closed (and replaced) when a context's features arrive
+}
+
+// contextWait is a wait for one context's features, which the resolutions for that context share:
+type contextWait struct {
+	header string
+
+	// guarded by singleContext.mu:
+	sent      *sentContext  // with the latest of its resolutions' calls
+	readers   int           // the resolutions waiting
+	asked     bool          // its turn has come, and it has been made the active context
+	abandoned chan struct{} // closed when no resolution is left waiting
+
+	done   chan struct{} // closed once one of these is set:
+	set    *featureSet
+	failed *resolution
 }
 
 // activeHeader is the x-featurehub header of the active context, or "" if there is none. It takes no lock.
@@ -40,17 +55,43 @@ func (s *singleContext) activeHeader() string {
 	return ""
 }
 
-// channels returns the turn and the current signal, making them on first use:
-func (s *singleContext) channels() (chan struct{}, chan struct{}) {
+// arrival returns the current signal, making it on first use:
+func (s *singleContext) arrival() chan struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.turn == nil {
-		s.turn = make(chan struct{}, 1)
-	}
 	if s.signal == nil {
 		s.signal = make(chan struct{})
 	}
-	return s.turn, s.signal
+	return s.signal
+}
+
+// join adds a resolution to the wait for its context, or queues one. It returns whether that is the only one, so nothing is
+// waiting yet: the caller then starts runWaits.
+func (s *singleContext) join(sent *sentContext) (*contextWait, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sent.call = s.calls.Add(1)
+	for _, wait := range s.waits {
+		// (not one that nobody waits for any more, or whose context an Init has replaced since it was asked for)
+		if wait.header == sent.header && wait.readers > 0 && (!wait.asked || s.activeHeader() == wait.header) {
+			wait.readers++
+			wait.sent = sent
+			return wait, false
+		}
+	}
+	wait := &contextWait{header: sent.header, sent: sent, readers: 1, abandoned: make(chan struct{}), done: make(chan struct{})}
+	s.waits = append(s.waits, wait)
+	return wait, len(s.waits) == 1
+}
+
+// leave takes a resolution out of a wait, which ends if it was the last:
+func (s *singleContext) leave(wait *contextWait) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	wait.readers--
+	if wait.readers == 0 {
+		close(wait.abandoned)
+	}
 }
 
 // arrived wakes the resolutions waiting for a context's features:
@@ -101,7 +142,7 @@ func (c *Config) setActiveContext(sent *sentContext) {
 // AwaitContextChange waits for a change of context that has begun to be told to the edge client (EdgeClient.ContextChange).
 // It is for edge clients: a rejection (or a stale environment) that arrives as the context changes was for the previous one
 // and must be ignored, and until the edge client has been told it can't see that. It must not be called from a method the
-// config calls (an EdgeProviderFunc, ContextChange or Close).
+// config calls (an EdgeProviderFunc or ContextChange).
 func (c *Config) AwaitContextChange() {
 	c.edgeMu.Lock()
 	defer c.edgeMu.Unlock()
@@ -135,12 +176,13 @@ func (c *Config) contextWait() time.Duration {
 // features to resolve from, or the failure to return:
 //   - When the active context is the resolution's and the features held are its features, it returns at once,
 //     taking no lock (the usual case: every resolution with the context given to Init).
-//   - Otherwise resolutions take turns. One for another context starts a change: it becomes the active context,
-//     and the edge client is asked for its features. It, and every resolution queued after it whatever its
-//     context, waits for the active context's features, up to contextWait (from when it started waiting). If they
-//     have not arrived by then, it is PROVIDER_NOT_READY; the next resolution for that context waits again,
-//     without asking the source again (but for passive polling's usual refresh, once an interval, for as long as it
-//     waits), and one for yet another context starts a new change.
+//   - Otherwise contexts take turns (runWaits). When one's turn comes it becomes the active context, the edge client
+//     is asked for its features, and it has a full contextWait for them to arrive, however long those before it took
+//     (the protocol's own_wait). The resolutions for a context made while it is queued or waited for share its request
+//     and its wait, so one can take longer than contextWait, if it has to wait for an earlier context first. If the
+//     features have not arrived by then, they are all PROVIDER_NOT_READY; the next resolution for that context waits
+//     again, without asking the source again (but for passive polling's usual refresh, once an interval, for as long
+//     as it waits). A wait also ends when every resolution in it has gone (its ctx was done).
 //   - With a polling interval of 0 nothing asks again, so once the request has failed it, and any later one for that
 //     context, is PROVIDER_NOT_READY at once. Shutdown ends the wait too.
 //   - If an Init makes another context the active one meanwhile, this one's features won't arrive: it is
@@ -159,38 +201,80 @@ func (c *Config) awaitContext(ctx context.Context, repository *ClientFeatureHubR
 		return set, nil
 	}
 
-	sent.call = c.context.calls.Add(1)
-	timer := time.NewTimer(c.contextWait())
-	defer timer.Stop()
-	turn, _ := c.context.channels()
+	wait, first := c.context.join(sent)
+	if first {
+		go c.runWaits()
+	}
 	select {
-	case turn <- struct{}{}:
-	case <-timer.C:
-		return nil, notReadyForContext("")
+	case <-wait.done:
 	case <-ctx.Done():
+		c.context.leave(wait)
 		return nil, notReadyForContext(ctx.Err().Error())
 	}
-	defer func() { <-turn }()
+	if wait.failed != nil {
+		failed := *wait.failed
+		return nil, &failed
+	}
+	return wait.set, nil
+}
+
+// runWaits waits for each context that resolutions are queued for in turn, until none is:
+func (c *Config) runWaits() {
+	for {
+		c.context.mu.Lock()
+		wait := c.context.waits[0]
+		c.context.mu.Unlock()
+
+		wait.set, wait.failed = c.waitFor(wait)
+
+		c.context.mu.Lock()
+		c.context.waits = c.context.waits[1:]
+		more := len(c.context.waits) > 0
+		c.context.mu.Unlock()
+		close(wait.done)
+		if !more {
+			return
+		}
+	}
+}
+
+// waitFor makes a wait's context the active one, and waits for its features for up to contextWait, or until no resolution is left
+// waiting. It returns the features, or the failure of every resolution that is:
+func (c *Config) waitFor(wait *contextWait) (*featureSet, *resolution) {
+	select {
+	case <-wait.abandoned:
+		return nil, notReadyForContext("")
+	default:
+	}
+	repository := c.repo()
+	if repository == nil {
+		return nil, notReadyForContext(shutDownMessage)
+	}
+	timer := time.NewTimer(c.contextWait())
+	defer timer.Stop()
 
 	// (a connection may be being made, by an application's edge provider that is slow)
-	if !c.lockEdge(ctx.Done(), timer.C) {
-		if ctx.Err() != nil {
-			return nil, notReadyForContext(ctx.Err().Error())
-		}
+	if !c.lockEdge(wait.abandoned, timer.C) {
 		return nil, notReadyForContext("")
 	}
+	c.context.mu.Lock()
+	sent := wait.sent
+	c.context.mu.Unlock()
 	client, stopped := c.changeContext(sent)
+	c.context.mu.Lock()
+	wait.asked = true
+	c.context.mu.Unlock()
 	ticker := time.NewTicker(stopCheckInterval)
 	defer ticker.Stop()
 	for {
-		_, signal := c.context.channels()
+		signal := c.context.arrival()
 		if c.closed.Load() {
 			return nil, notReadyForContext(shutDownMessage)
 		}
-		if set := repository.readyFor(header); set != nil {
+		if set := repository.readyFor(wait.header); set != nil {
 			return set, nil
 		}
-		if c.context.activeHeader() != header {
+		if c.context.activeHeader() != wait.header {
 			return nil, notReadyForContext("another context has replaced it")
 		}
 		if c.failed.Load() {
@@ -215,8 +299,8 @@ func (c *Config) awaitContext(ctx context.Context, repository *ClientFeatureHubR
 			}
 		case <-timer.C:
 			return nil, notReadyForContext("")
-		case <-ctx.Done():
-			return nil, notReadyForContext(ctx.Err().Error())
+		case <-wait.abandoned:
+			return nil, notReadyForContext("")
 		}
 	}
 }

@@ -163,7 +163,6 @@ func (r *ClientFeatureHubRepository) updated(keys []string, fullSet bool) {
 		return // only a full set makes the repository ready, and nothing has read what it is to change
 	}
 	if r.hasData.CompareAndSwap(false, true) {
-		r.logger.Trace("Repository is ready")
 		if listener != nil && listener.ready != nil {
 			listener.ready()
 		}
@@ -181,7 +180,7 @@ func (r *ClientFeatureHubRepository) AddValueInterceptor(valueInterceptor interf
 	if r.interceptorsDone != nil {
 		r.interceptorsMu.Unlock()
 		if valueInterceptor.Close != nil {
-			valueInterceptor.Close()
+			closeSafely(r.logger, "a value interceptor", valueInterceptor.Close)
 		}
 		return
 	}
@@ -221,7 +220,7 @@ func (r *ClientFeatureHubRepository) closeWithin(timeout time.Duration) {
 			defer close(done)
 			for _, interceptor := range interceptors {
 				if interceptor.Close != nil {
-					interceptor.Close()
+					closeSafely(r.logger, "a value interceptor", interceptor.Close)
 				}
 			}
 		}()
@@ -506,10 +505,15 @@ func (r *ClientFeatureHubRepository) processFeatures(context string, forContext 
 	r.broughtBy = connection
 	r.featuresMutex.Unlock()
 
-	r.logger.Debugf("Received %d features from server", len(features))
+	first := !r.hasData.Load()
 	r.updated(changed, true)
 	if listener := r.listener.Load(); listener != nil && listener.contextFeatures != nil {
 		listener.contextFeatures(connection)
+	}
+	// (last, so that a slow logger holds up nothing that waits for the features)
+	r.logger.Debugf("Received %d features from server", len(features))
+	if first {
+		r.logger.Trace("Repository is ready")
 	}
 	return true
 }

@@ -154,6 +154,7 @@ func TestAnInitWhoseReplacementIsStillBeingMadeFails(t *testing.T) {
 	for _, next := range []string{"fails", "is made", "has brought its features"} {
 		t.Run(next, func(t *testing.T) {
 			var older *slowSource
+			var once sync.Once
 			making, finish := make(chan struct{}), make(chan struct{})
 			config := NewConfig("http://isaan.example", clientEvaluatedKey, func(_ *Config, repository interfaces.InternalRepository) (interfaces.EdgeClient, error) {
 				if older == nil {
@@ -164,7 +165,7 @@ func TestAnInitWhoseReplacementIsStillBeingMadeFails(t *testing.T) {
 				if next == "has brought its features" {
 					repository.ProcessFeatures([]*models.FeatureState{pastry(2, "new value")})
 				}
-				close(making)
+				once.Do(func() { close(making) }) // (an Init that gave up tries again once this has failed)
 				<-finish
 				if next == "fails" {
 					return nil, errors.NewErrBadConfig("it can't be made")
@@ -192,7 +193,13 @@ func TestAnInitWhoseReplacementIsStillBeingMadeFails(t *testing.T) {
 					assert.Equal(t, openfeature.GeneralCode, initError.ErrorCode)
 				}
 			}
-			<-second
+			// the one making the connection gave up waiting for it too, and no Init has succeeded yet:
+			if err := <-second; next == "has brought its features" {
+				assert.NoError(t, err)
+			} else {
+				assert.Error(t, err)
+				assert.Error(t, config.Init(openfeature.EvaluationContext{}), "nor does one that starts now")
+			}
 			time.Sleep(2 * afterInitDelay)
 			drainEvents(config)
 			close(finish)

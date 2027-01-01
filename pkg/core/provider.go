@@ -111,15 +111,19 @@ func (c *Config) InitWithContext(ctx context.Context, evaluationContext openfeat
 			return err
 		}
 	}
-	wasRunning := c.running.Swap(true)
-	return c.leftWithNoConnection(ctx, start, wasRunning)
+	c.running.Store(true)
+	if err := c.leftWithNoConnection(ctx, start); err != nil {
+		return err
+	}
+	c.succeeded.Store(true)
+	return nil
 }
 
 // leftWithNoConnection is the error of an Init whose connection was closed as it was made, with none made since: the provider has
 // features, but nothing will update them until another Init makes a connection. That one's features make it READY. (If another
 // Init is still making it when this one's time runs out, that is an error too, as it may yet fail. Not for
-// a provider that was running already, which carries on with its features: what makes the connection says if it can't be made.)
-func (c *Config) leftWithNoConnection(ctx context.Context, start time.Time, wasRunning bool) error {
+// a provider an Init has succeeded for before, which carries on with its features: what makes the connection says if it can't be made.)
+func (c *Config) leftWithNoConnection(ctx context.Context, start time.Time) error {
 	var deadline <-chan time.Time
 	if c.WaitForData != nil {
 		timer := time.NewTimer(*c.WaitForData - time.Since(start))
@@ -127,7 +131,7 @@ func (c *Config) leftWithNoConnection(ctx context.Context, start time.Time, wasR
 		deadline = timer.C
 	}
 	if !c.lockEdge(ctx.Done(), deadline) {
-		if wasRunning {
+		if c.succeeded.Load() {
 			return nil
 		}
 		c.readyMu.Lock()
@@ -231,7 +235,7 @@ func (c *Config) waitForContext(ctx context.Context, start time.Time, header str
 		if repository == nil {
 			return c.initError(errors.NewErrConfigClosed())
 		}
-		_, signal := c.context.channels()
+		signal := c.context.arrival()
 		if repository.featuresFor(header) || repository.featuresFor(c.context.activeHeader()) {
 			return nil
 		}
@@ -417,6 +421,7 @@ func (c *Config) featuresReady() {
 	announce := c.announceReady
 	if announce {
 		c.running.Store(true)
+		c.succeeded.Store(true)
 	}
 	c.readyMu.Unlock()
 
@@ -458,6 +463,7 @@ func (c *Config) contextFeatures(connection int) {
 	if repository := c.repo(); c.announceContext && repository != nil && repository.featuresFor(c.context.activeHeader()) {
 		announce, c.announceContext = true, false
 		c.running.Store(true)
+		c.succeeded.Store(true)
 	}
 	c.readyMu.Unlock()
 	c.eventsMu.Lock()

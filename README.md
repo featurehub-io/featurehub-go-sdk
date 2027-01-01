@@ -312,8 +312,14 @@ once the user is known.
 That user's own attributes may change (their plan, say). The first read with the changed context fetches its features
 and waits for them, for up to `WithWaitForData` (10 seconds if it isn't set). If they haven't arrived by then, the read
 gets its default value with `PROVIDER_NOT_READY`, and the next one waits again. (With a polling interval of 0, a failed
-request is not made again, so reads don't wait for it.) Reads take turns meanwhile, and none is
-answered with the features of a context other than its own. Once FeatureHub has stopped the provider for good (see
+request is not made again, so reads don't wait for it.) None is answered with the features of a context other than its own.
+
+If the user's attributes change again meanwhile, each change takes its turn: it has one request, and a full
+`WithWaitForData` for its features, which all reads with those attributes share. So a read that has to wait for an earlier
+change first can take longer than `WithWaitForData`; give the read a Go context with a deadline to limit it. `Init` never
+takes longer than `WithWaitForData` in all.
+
+Once FeatureHub has stopped the provider for good (see
 below), only the context of the features it holds is answered; any other is `PROVIDER_NOT_READY`.
 
 ### Events

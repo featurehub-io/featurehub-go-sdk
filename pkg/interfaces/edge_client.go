@@ -6,10 +6,11 @@ type EdgeClient interface {
 	// Poll - triggers the client to check if it needs to poll again
 	Poll() error
 	// ContextChange - support for Server Side Evaluation, changes the header to match. Whatever a request for an earlier
-	// context brings must be ignored: ReceiverFor does so. (A RequestReporter whose only request has failed, with a polling
+	// context brings must be ignored: ReceiverFor does so. Cancel that request if it is still in flight, so that this one
+	// needn't wait for it. It must not block, or use the provider, which may hold a lock. (A RequestReporter whose only request has failed, with a polling
 	// interval of 0, is given "" to ask again when Init is called again, though it is never sent a context)
 	ContextChange(header string)
-	// Close - stops and shuts down the client
+	// Close - stops and shuts down the client. No lock is held, and it is waited for no longer than WithCloseTimeout
 	Close()
 	// Stopped - true once the client has stopped for good (closed, told to stop by the server, or its requests
 	// were rejected). A stopped client never connects again.

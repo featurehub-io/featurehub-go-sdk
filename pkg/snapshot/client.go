@@ -59,6 +59,8 @@ type Client struct {
 	failure     error      // why the last request for the current context failed, unless it has been asked for again since
 	timer       *time.Timer
 
+	cancelRequest context.CancelFunc // cancels the last request made, once the context has changed
+
 	stopped    atomic.Bool
 	stopReason atomic.Pointer[error]
 }
@@ -160,6 +162,9 @@ func (c *Client) ContextChange(header string) {
 		c.context, c.loaded = header, false
 		c.before = c.finished
 		c.changes++
+		if c.cancelRequest != nil {
+			c.cancelRequest() // so that the new context's doesn't wait for it
+		}
 	}
 	wanted, seen := c.started && !c.loaded, c.finished
 	c.failure = nil
@@ -330,6 +335,12 @@ func (c *Client) requestLocked(force bool) (err error) {
 		c.mu.Unlock()
 		return nil
 	}
+	ctx, cancel := context.WithCancel(c.ctx)
+	defer cancel()
+	c.cancelRequest = cancel
+	if c.changes != changes {
+		cancel() // it has changed already
+	}
 	etag := ""
 	if c.etagURL == requestURL && c.etagChanges == changes {
 		etag = c.etag
@@ -344,7 +355,6 @@ func (c *Client) requestLocked(force bool) (err error) {
 		c.mu.Unlock()
 	}()
 
-	ctx := c.ctx
 	if c.options.RequestTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, c.options.RequestTimeout)
@@ -365,20 +375,12 @@ func (c *Client) requestLocked(force bool) (err error) {
 		req.Header.Set("If-None-Match", etag)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, body, err := c.fetch(req)
 	if err != nil {
 		if c.superseded(requestURL, changes) {
 			return nil
 		}
 		return c.failed(fmt.Errorf("fetching features from %s: %w", source, safe.Error(err)))
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		if c.superseded(requestURL, changes) {
-			return nil
-		}
-		return c.failed(fmt.Errorf("reading features from %s: %w", source, safe.Error(err)))
 	}
 
 	status := resp.StatusCode
@@ -424,6 +426,33 @@ func (c *Client) requestLocked(force bool) (err error) {
 		return nil
 	default:
 		return c.failed(fmt.Errorf("fetching features from %s gave %d", source, status))
+	}
+}
+
+// fetch makes a request and reads its whole answer. Once the request's context is done it returns at once, even if the
+// application's HTTPClient can't cancel it, so that nothing waits for an answer that is no longer wanted:
+func (c *Client) fetch(req *http.Request) (*http.Response, []byte, error) {
+	type answer struct {
+		resp *http.Response
+		body []byte
+		err  error
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			answered <- answer{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		answered <- answer{resp, body, err}
+	}()
+	select {
+	case got := <-answered:
+		return got.resp, got.body, got.err
+	case <-req.Context().Done():
+		return nil, nil, req.Context().Err()
 	}
 }
 

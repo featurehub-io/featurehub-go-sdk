@@ -1,6 +1,7 @@
 package pollingclient
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -79,7 +80,8 @@ type PollingBase struct {
 	mu                      sync.Mutex
 	stopped                 bool
 	header                  string
-	changes                 int // counts changes of the header: an answer for one is only used if there has been none since
+	cancel                  context.CancelFunc // cancels the last request made
+	changes                 int                // counts changes of the header: an answer for one is only used if there has been none since
 	extraHeaders            map[string]string
 	shaHeader               string
 	etag                    string
@@ -157,7 +159,7 @@ func (b *PollingBase) ExtraHeaders(headers map[string]string) {
 //
 // A new header drops the ETag, which belongs to the context it was received for (otherwise the server would
 // answer the new context's first poll with a 304), and a poll in flight for the old header is repeated for the new
-// one rather than delivered, whatever its answer: a rejection of the old context doesn't stop the new one's.
+// one rather than delivered, and cancelled so that the new one needn't wait for it. Whatever its answer, a rejection of the old context doesn't stop the new one's.
 func (b *PollingBase) AttributeHeader(header string) {
 	b.applyMu.Lock()
 	defer b.applyMu.Unlock()
@@ -167,6 +169,9 @@ func (b *PollingBase) AttributeHeader(header string) {
 		b.etag = ""
 		b.changes++
 		b.failure = nil
+		if b.cancel != nil {
+			b.cancel()
+		}
 	}
 	b.header = header
 	b.shaHeader = models.ContextSHA(header) // lowercase hex, as every FeatureHub SDK sends it
@@ -282,14 +287,26 @@ func (b *PollingBase) poll(seen *int) (bool, error) {
 
 // doPoll makes one request, and returns how often the header had changed when it was made:
 func (b *PollingBase) doPoll() (int, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	b.mu.Lock()
-	request := pollRequest{header: b.header, shaHeader: b.shaHeader, etag: b.etag, extraHeaders: b.extraHeaders, changes: b.changes}
+	b.cancel = cancel
+	request := pollRequest{ctx: ctx, header: b.header, shaHeader: b.shaHeader, etag: b.etag, extraHeaders: b.extraHeaders, changes: b.changes}
 	b.mu.Unlock()
-	return request.changes, b.pollFor(request)
+	// one whose transport can't be cancelled is abandoned: whatever its answer, it is for an earlier context, and ignored
+	answer := make(chan error, 1)
+	go func() { answer <- b.pollFor(request) }()
+	select {
+	case err := <-answer:
+		return request.changes, err
+	case <-ctx.Done():
+		return request.changes, ctx.Err()
+	}
 }
 
 // pollRequest is what a request is made with:
 type pollRequest struct {
+	ctx                     context.Context // done once the context has changed
 	header, shaHeader, etag string
 	extraHeaders            map[string]string
 	changes                 int
@@ -305,7 +322,7 @@ func (b *PollingBase) pollFor(request pollRequest) error {
 		pollURL += "&" + models.EncodeQueryComponent(params[i]) + "=" + models.EncodeQueryComponent(params[i+1])
 	}
 
-	req, err := http.NewRequest(http.MethodGet, pollURL, nil)
+	req, err := http.NewRequestWithContext(request.ctx, http.MethodGet, pollURL, nil)
 	if err != nil {
 		return safe.Error(err)
 	}
